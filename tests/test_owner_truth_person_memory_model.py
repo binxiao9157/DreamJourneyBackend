@@ -324,5 +324,46 @@ class OwnerTruthPersonMemoryModelTests(unittest.TestCase):
         self.assertNotIn("lifeEvent", derivation["rebuiltDimensions"])
 
 
+class SemanticCandidateTests(unittest.TestCase):
+    def test_index_keeps_every_pair_accepted_by_exhaustive_predicate(self):
+        model = person_memory_model
+        # Cover containment with few distinct bigrams, overlap without
+        # containment, missing subjects and typed identity across disjoint text.
+        records = []
+        for subject in (None, "person-A", "person-B"):
+            for text in (
+                "", "甲", "丙丁", "甲" * 24, "乙丙丁戊己庚辛壬" + "甲" * 24,
+                "甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉戌亥",
+                "甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉戌子",
+                "ＡＢＣ", "abc", "我喜欢散步", "我不喜欢散步",
+            ):
+                for value in (None, "a", "b"):
+                    records.append(dict(
+                        narrative=text, primaryKind="lifeEvent",
+                        sensitivity="standard", perspectiveType="firstPerson",
+                        claimSubjectId=subject, semanticSlot="fact", semanticValue=value,
+                        facetEvidence={"places": [{"value": "old-city"}]},
+                    ))
+        assertions = [model._semantic_assertion(r) for r in records]
+        pairs = {tuple(sorted(pair)) for pair in model._equivalence_candidates(records, assertions)}
+        accepted = {
+            (i, j) for i, left in enumerate(records)
+            for j in range(i + 1, len(records))
+            if model._records_equivalent(left, records[j])
+        }
+        self.assertTrue(accepted)
+        self.assertEqual(accepted - pairs, set())
+
+    def test_unrelated_claims_do_not_run_quadratic_predicate_checks(self):
+        model = person_memory_model
+        records = [dict(
+            narrative="", primaryKind="lifeEvent", sensitivity="standard",
+            perspectiveType="firstPerson", claimSubjectId="owner",
+            semanticSlot="fact", semanticValue=str(i),
+        ) for i in range(300)]
+        assertions = [model._semantic_assertion(r) for r in records]
+        self.assertEqual(list(model._equivalence_candidates(records, assertions)), [])
+
+
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

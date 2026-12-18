@@ -12,6 +12,36 @@ from app.services.in_memory_store import InMemoryStore
 
 
 class DeepSeekEchoAnswerProxyTests(unittest.TestCase):
+    def test_question_background_is_not_a_required_answer_or_a_source(self):
+        proxy = DeepSeekEchoAnswerProxy(Settings())
+        for scope, required, prefix, expected in (
+            ("personal", True, "[confirmed-memory:a|experience]", True),
+            ("personal", True, "[confirmed-memory-group:b|experience]", True),
+            ("family", True, "[confirmed-memory:a|experience]", False),
+            ("personal", False, "[confirmed-memory:a|experience]", False),
+            ("personal", True, "[archive]", False),
+        ):
+            with self.subTest(scope=scope, required=required, prefix=prefix):
+                body = proxy.build_request(
+                    query="我读书时丢的东西最后找到了吗？",
+                    generation_context=prefix + "\n1980 年找回了。",
+                    persona_scope=scope,
+                    requires_authorized_memory=required,
+                )["json"]
+                rules = body["messages"][0]["content"]
+                self.assertEqual("response_format" in body, expected)
+                if expected:
+                    self.assertEqual(body["response_format"], {"type": "json_object"})
+                    self.assertIn('{"answer":null}', rules)
+                    self.assertNotIn("<MEMORY_GAP>", rules)
+                else:
+                    self.assertIn("不要输出 JSON", rules)
+                self.assertEqual("背景细节缺证" in rules, expected)
+                if expected:
+                    self.assertIn("无法区分，则先澄清", rules)
+                    self.assertIn("只有全部所问均无法确认", rules)
+                    self.assertIn("不把背景当成已证实", rules)
+
     def test_family_prompt_is_memory_bounded(self) -> None:
         proxy = DeepSeekEchoAnswerProxy(
             Settings(deepseek_api_key="server-secret", deepseek_base_url="https://provider.invalid")

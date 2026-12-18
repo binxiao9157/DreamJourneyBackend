@@ -362,8 +362,14 @@ class OwnerTruthMemorySearchHit:
     rank: int
     match_kind: str
     match_count: int
+    # Internal provenance only. Do not serialize an extra ranking field.
+    lexical_rank: int | None = None
 
     def __post_init__(self) -> None:
+        if self.lexical_rank is not None and (
+            type(self.lexical_rank) is not int or self.lexical_rank < 1
+        ):
+            raise OwnerTruthMemorySearchReadError("lexical rank must be positive")
         if not isinstance(self.document, OwnerTruthSearchDocument):
             raise OwnerTruthMemorySearchReadError("search hit requires a typed document")
         if not isinstance(self.rank, int) or isinstance(self.rank, bool) or self.rank < 1:
@@ -713,10 +719,22 @@ def search_document_projection_digest(
     ).hexdigest()
 
 
+def explicit_answer_topic(query: str) -> str | None:
+    """Short noun-like topic at the end of a leading relative clause."""
+    lead, comma, rest = query.partition(",")
+    if not comma or not rest.strip() or "?" in lead:
+        return None
+    match = re.search(r"的([\u3400-\u9fff]{2,4})$", lead)
+    if match and match[1] not in _QUERY_STOP_TERMS:
+        return match[1]
+    return None
+
+
 def search_owner_truth_documents(
     *,
     projection: OwnerTruthSearchDocumentProjection,
     query_plan: OwnerTruthMemorySearchQueryPlan,
+    answer_eligible_versions: frozenset[str] | None = None,
 ) -> tuple[OwnerTruthMemorySearchHit, ...]:
     """Run a deterministic, owner-scoped fallback until semantic ranking exists."""
 
@@ -771,6 +789,15 @@ def search_owner_truth_documents(
         )
         scored.append((score, match_count, document, match_kind))
     scored.sort(key=lambda item: (-item[0], -item[1], item[2].memory_version_id))
+    # A repeated generic phrase can otherwise crowd a unique object out
+    # before the first cut. Never add hits or change public search ranking.
+    if answer_eligible_versions is not None and (topic := explicit_answer_topic(query)):
+        matches = [
+            i for i, (_, _, doc, _) in enumerate(scored)
+            if doc.memory_version_id in answer_eligible_versions and topic in doc.search_text
+        ]
+        if len(matches) == 1:
+            scored.insert(0, scored.pop(matches[0]))
     return tuple(
         OwnerTruthMemorySearchHit(
             document=document,
@@ -817,6 +844,24 @@ def _deterministic_query_terms(query: str) -> tuple[str, ...]:
             if len(terms) >= 96:
                 break
     return tuple(sorted(terms, key=lambda item: (-len(item), item)))
+
+
+def has_direct_query_match(document: OwnerTruthSearchDocument, normalized_query: str) -> bool:
+    """Require a literal phrase, not just expanded synonyms or short fragments."""
+    if not normalized_query:
+        return False
+    if normalized_query in document.search_text:
+        return True
+    # A name can be partially transcribed. Also accept two distinct literal
+    # trigrams, but never count a repeated word twice or rely on synonyms.
+    found_trigram = False
+    for term in _deterministic_query_terms(normalized_query):
+        if len(term) < 3 or term not in normalized_query or term not in document.search_text:
+            continue
+        if len(term) >= 4 or found_trigram:
+            return True
+        found_trigram = True
+    return False
 
 
 def _query_required_evidence_markers(query: str) -> tuple[str, ...]:

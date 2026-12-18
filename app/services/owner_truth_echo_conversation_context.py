@@ -27,9 +27,21 @@ OWNER_TRUTH_ECHO_CONVERSATION_MAX_TURNS = 6
 OWNER_TRUTH_ECHO_CONVERSATION_MAX_TURN_CHARS = 500
 OWNER_TRUTH_ECHO_CONVERSATION_MAX_TOTAL_CHARS = 2_400
 OWNER_TRUTH_ECHO_CONVERSATION_RETENTION_SECONDS = 86_400
+# A demonstrative can introduce a new subject. Replace the query only when
+# the whole utterance is a reference, never on a prefix of a longer question.
 _FOLLOW_UP_REFERENCE = re.compile(
-    r"^(?:那|这|它|该|刚才|刚刚|上面|前面|然后)(?:个|件|位|所|年|道|段|次|部分|里|是|还|又|怎么|为什么|什么|哪|有|呢|吗|[？?])?"
+    r"(?:那|这|它|该|刚才|刚刚|上面|前面|然后)"
+    r"(?:个|件事?|位|所|年|一年|天|一天|道|段|次|部分|里|时|时候|个人)?"
+    r"(?:是|在|还有|有|又是|还是)?"
+    r"(?:谁|谁的|哪年|哪一年|哪天|哪一天|哪里|哪儿|什么时候|多久|多少|什么|什么原因|"
+    r"怎么回事|为什么|怎么样|怎么了|后来|然后|接着|发生了什么|结果如何)?"
+    r"(?:呢|吗|呀|啊)?"
 )
+
+
+def _is_follow_up_reference(text: str) -> bool:
+    compact = re.sub(r"[\s，,。.!！?？]", "", text)
+    return _FOLLOW_UP_REFERENCE.fullmatch(compact) is not None
 
 
 class OwnerTruthEchoConversationContextError(ValueError):
@@ -74,7 +86,7 @@ def resolve_owner_truth_retrieval_query(
             used_history=cue is not None,
             source="sameProductSessionUserTurn" if cue else "currentQuery",
         )
-    if not normalized or not _FOLLOW_UP_REFERENCE.match(normalized):
+    if not normalized or not _is_follow_up_reference(normalized):
         return OwnerTruthRetrievalQueryResolution(
             retrieval_query=normalized,
             used_history=False,
@@ -84,7 +96,7 @@ def resolve_owner_truth_retrieval_query(
         if not isinstance(turn, Mapping) or str(turn.get("role") or "") != "user":
             continue
         previous = " ".join(str(turn.get("text") or "").split())
-        if not previous or _FOLLOW_UP_REFERENCE.match(previous):
+        if not previous or _is_follow_up_reference(previous):
             continue
         return OwnerTruthRetrievalQueryResolution(
             retrieval_query=previous,

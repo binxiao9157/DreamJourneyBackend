@@ -7,6 +7,7 @@ import json
 from threading import Event, Thread
 from time import sleep
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 from app.async_effects.consumer_repository import InMemoryAsyncEffectConsumerRepository
@@ -227,6 +228,24 @@ class OwnerTruthMemoryProjectionWorkerTests(unittest.TestCase):
             job_type=MEMORY_PROJECTION_REBUILD_JOB_TYPE,
         )
         self.store = self._store_for_intent(self.intent)
+
+    def test_projection_opts_into_renewable_lock_and_wall_clock_completion(self):
+        repository = self.store.lease_repository
+        with patch.object(repository, "load_intent", wraps=repository.load_intent) as load, patch.object(
+            repository, "complete", wraps=repository.complete
+        ) as complete:
+            result = self.worker().run_once()
+        self.assertEqual(result["status"], "completed")
+        self.assertTrue(load.call_args.kwargs["allow_heartbeat"])
+        self.assertEqual(complete.call_args.kwargs["expected_intent"], self.intent)
+
+    def test_projection_renewal_opts_into_post_lock_wall_clock_fence(self):
+        worker = self.worker()
+        lease = worker._claim_next()
+        repository = self.store.lease_repository
+        with patch.object(repository, "heartbeat", wraps=repository.heartbeat) as heartbeat:
+            worker._renew_lease(lease)
+        self.assertTrue(heartbeat.call_args.kwargs["enforce_wall_clock"])
 
     def _store_for_intent(
         self,

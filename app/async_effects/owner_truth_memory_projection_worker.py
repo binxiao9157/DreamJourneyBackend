@@ -293,7 +293,7 @@ class OwnerTruthMemoryProjectionWorkerRuntime:
 
     def _consume_current_lease(self, lease: AsyncEffectJobLease) -> dict[str, Any]:
         lease_repository = self._store.async_effect_lease_repository()
-        intent = lease_repository.load_intent(lease)
+        intent = lease_repository.load_intent(lease, allow_heartbeat=True)
         if intent.job_type != MEMORY_PROJECTION_REBUILD_JOB_TYPE:
             raise OwnerTruthMemoryProjectionWorkerError("claimed job does not match projection worker type")
         admission_repository = self._store.owner_truth_memory_projection_target_admission_repository()
@@ -319,6 +319,7 @@ class OwnerTruthMemoryProjectionWorkerRuntime:
                 lease,
                 outcome="blocked",
                 error_code=admission.reason_code,
+                expected_intent=intent,
             )
             return self._payload(
                 status="blocked",
@@ -370,7 +371,7 @@ class OwnerTruthMemoryProjectionWorkerRuntime:
                 completion=receipt,
                 kind=InAppMessageKind.PROJECTION_STATUS,
             )
-        completion = lease_repository.complete(lease, outcome="succeeded")
+        completion = lease_repository.complete(lease, outcome="succeeded", expected_intent=intent)
         return self._payload(
             status="completed",
             reason=reason,
@@ -473,6 +474,7 @@ class OwnerTruthMemoryProjectionWorkerRuntime:
             self._store.async_effect_lease_repository().heartbeat(
                 lease,
                 lease_seconds=self._lease_seconds,
+                enforce_wall_clock=True,
             )
 
     def _rebuild_search_projection(

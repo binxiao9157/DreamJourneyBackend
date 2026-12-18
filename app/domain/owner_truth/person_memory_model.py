@@ -13,7 +13,7 @@ derived objects is allowed to become a second source of truth.
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, defaultdict
 from hashlib import sha256
 import json
 import re
@@ -42,6 +42,7 @@ PERSON_MEMORY_MODEL_ALGORITHM_VERSION = "evidence-bound-person-model-v2"
 _WHITESPACE = re.compile(r"\s+")
 _SEMANTIC_TEXT_NOISE = re.compile(r"[^0-9a-z\u3400-\u9fff]+")
 _MAX_TEXT = 1_200
+_ANCHORED_SIMILARITY = 0.72
 _MAX_SECTION_COUNT = 10
 _MAX_BLOCK_MEMORIES = 3
 
@@ -458,7 +459,7 @@ def _records_equivalent(left: Mapping[str, Any], right: Mapping[str, Any]) -> bo
     similarity = _text_similarity(left_text, right_text)
     if similarity >= 0.9:
         return True
-    return bool(_record_anchor(left) & _record_anchor(right)) and similarity >= 0.72
+    return bool(_record_anchor(left) & _record_anchor(right)) and similarity >= _ANCHORED_SIMILARITY
 
 
 def _unique_citations(records: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -568,6 +569,61 @@ def _consolidated_record(
     return public_group, consolidated
 
 
+def _equivalence_candidates(
+    records: list[dict[str, Any]],
+    assertions: list[tuple[str, str, str] | None],
+) -> Iterable[tuple[int, int]]:
+    """Yield a superset of matching pairs, never an approximate nearest-N list."""
+    buckets = defaultdict(list)
+    texts = []
+    for index, record in enumerate(records):
+        text = _semantic_text(record.get("narrative"))
+        texts.append(text)
+        subject = _explicit_claim_subject_key(record)
+        if subject is None and not text:
+            continue
+        key = (
+            record["primaryKind"], record["sensitivity"], record["perspectiveType"],
+            subject, text if subject is None else None,
+        )
+        buckets[key].append(index)
+
+    for indices in buckets.values():
+        if len(indices) < 2:
+            continue
+        grams = {i: _character_bigrams(texts[i]) for i in indices}
+        frequency = Counter(token for tokens in grams.values() for token in tokens)
+        postings: dict[str, list[int]] = defaultdict(list)
+        typed: dict[tuple[str, str, str], list[int]] = defaultdict(list)
+        for i in sorted(indices, key=lambda k: -len(texts[k])):
+            assertion = assertions[i]
+            if assertion is not None:
+                # Typed matches need not share a single character of narrative.
+                for j in typed[assertion]:
+                    yield j, i
+                typed[assertion].append(i)
+
+            # Jaccard >= t requires at least t * n shared bigrams. Leave
+            # strictly fewer unseen. Rare-first order only reduces work.
+            # Earlier strings are longer, so containment hits this prefix too.
+            tokens = grams[i]
+            prefix = len(tokens) - int(_ANCHORED_SIMILARITY * len(tokens)) + 1
+            candidates = set()
+            for token in sorted(tokens, key=frequency.get)[:prefix]:
+                candidates.update(postings[token])
+            for j in candidates:
+                if assertion is not None and assertions[j] is not None:
+                    continue
+                if texts[i] in texts[j]:
+                    yield j, i
+                    continue
+                shared = len(tokens & grams[j])
+                if shared / (len(tokens) + len(grams[j]) - shared) >= _ANCHORED_SIMILARITY:
+                    yield j, i
+            for token in tokens:
+                postings[token].append(i)
+
+
 def _semantic_consolidation(
     records: list[dict[str, Any]],
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -585,10 +641,10 @@ def _semantic_consolidation(
         if left_root != right_root:
             parents[max(left_root, right_root)] = min(left_root, right_root)
 
-    for left in range(len(records)):
-        for right in range(left + 1, len(records)):
-            if _records_equivalent(records[left], records[right]):
-                union(left, right)
+    assertions = [_semantic_assertion(record) for record in records]
+    for left, right in _equivalence_candidates(records, assertions):
+        if root(left) != root(right) and _records_equivalent(records[left], records[right]):
+            union(left, right)
 
     equivalent_clusters: dict[int, list[int]] = {}
     for index in range(len(records)):
@@ -611,15 +667,24 @@ def _semantic_consolidation(
         if left_root != right_root:
             conflict_parents[max(left_root, right_root)] = min(left_root, right_root)
 
-    for position, left_root in enumerate(cluster_roots):
-        for right_root in cluster_roots[position + 1 :]:
-            if any(
-                _records_conflict(records[left], records[right])
-                for left in equivalent_clusters[left_root]
-                for right in equivalent_clusters[right_root]
-            ):
-                conflict_edges.add((left_root, right_root))
-                conflict_union(left_root, right_root)
+    # Conflict identity deliberately spans different primary kinds and
+    # includes unidentified subjects. Check every member, not just a summary.
+    claims = defaultdict(list)
+    for right, assertion in enumerate(assertions):
+        if assertion is None:
+            continue
+        record = records[right]
+        key = (record["sensitivity"], record["perspectiveType"], assertion[:2])
+        for left in claims[key]:
+            if assertions[left] == assertion:
+                continue
+            a, b = sorted((root(left), root(right)))
+            if a == b or (a, b) in conflict_edges:
+                continue
+            if _records_conflict(records[left], record):
+                conflict_edges.add((a, b))
+                conflict_union(a, b)
+        claims[key].append(right)
 
     components: dict[int, list[int]] = {}
     for cluster_root in cluster_roots:

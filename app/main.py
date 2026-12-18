@@ -593,7 +593,7 @@ from app.services.owner_truth_echo_conversation_context import (
     OwnerTruthEchoConversationContextService,
     resolve_owner_truth_retrieval_query,
 )
-from app.services.deepseek import DeepSeekEchoAnswerProxy, DeepSeekKnowledgeExtractionProxy
+from app.services.deepseek import DeepSeekEchoAnswerProxy, DeepSeekKnowledgeExtractionProxy, InvalidFormalEchoAnswer
 from app.services.knowledge_store import (
     KB_OPERATION_GOVERNANCE,
     KB_OPERATION_MUTATION,
@@ -7817,6 +7817,66 @@ async def _http_request_unit_of_work(factory, **identity):
             yield unit
 
 
+# The client has a 15s launch budget. Reserve time for the normal authorized
+# snapshot, single ticket write and SDK startup. Never retry the POST.
+_LIVE_PROJECTION_WAIT_SECONDS = 10.0
+
+
+async def _wait_for_live_owner_projection(request: Request) -> bool:
+    """Return False on disconnect. No connection or transaction spans a wait."""
+    probe = getattr(store, "live_owner_projection_pending", None)
+    if not callable(probe):
+        return True
+    bearer = _request_bearer_token(request)
+    if not bearer or _tokens_match(bearer, _configured_backend_api_token()):
+        return True
+    started = request.state.voice_launch_started_at
+    if "application/json" not in request.headers.get("content-type", "").lower():
+        return True
+    body = await _request_json_payload(request)
+    owner = body.get("userId")
+    if (
+        not isinstance(owner, str) or not owner
+        or body.get("purpose", "echoLive") != "echoLive"
+        or body.get("personaScope", "personal") != "personal"
+        or body.get("targetPersonaId", owner) != owner
+        or body.get("digitalHumanId", owner) != owner
+        or body.get("viewerFamilyMemberID")
+    ):
+        return True
+
+    def pending() -> bool:
+        # Bind the hint to the authenticated owner, never to a client-supplied
+        # vault alone. The normal route rechecks auth, policy and rights.
+        with store.request_unit_of_work(
+            correlation_id=request.state.voice_launch_trace_id,
+            command_id="liveProjectionReadiness",
+        ):
+            session = _auth_session_service().resolve_access_token(bearer)
+            return bool(session and session.get("userId") == owner and probe(owner))
+
+    deadline = started + _LIVE_PROJECTION_WAIT_SECONDS
+    waiting = False
+    while (remaining := deadline - time.perf_counter()) > 0:
+        if await request.is_disconnected():
+            return False
+        try:
+            rebuilding = await asyncio.wait_for(asyncio.to_thread(pending), remaining)
+        except asyncio.TimeoutError:
+            break
+        if not rebuilding:
+            if waiting:
+                _log_voice_launch_stage(request, "projectionWaitEnded", started)
+            return not await request.is_disconnected()
+        if not waiting:
+            _log_voice_launch_stage(request, "projectionWaitStarted", started)
+            waiting = True
+        await asyncio.sleep(min(0.25, max(0.0, deadline - time.perf_counter())))
+    _log_voice_launch_stage(request, "projectionWaitExpired", started)
+    # The existing snapshot fence decides whether a ticket can be issued.
+    return not await request.is_disconnected()
+
+
 @app.middleware("http")
 async def database_request_unit_of_work(request: Request, call_next):
     recovery_response = _recovery_access_denied_response(request)
@@ -7829,6 +7889,12 @@ async def database_request_unit_of_work(request: Request, call_next):
     correlation_id = secrets.token_hex(16)
     command_id = secrets.token_hex(16)
     try:
+        if (
+            request.url.path == "/voice/realtime-token"
+            and getattr(request, "method", None) == "POST"
+            and not await _wait_for_live_owner_projection(request)
+        ):
+            return JSONResponse(status_code=499, content={}, headers={"Cache-Control": "no-store"})
         async with _http_request_unit_of_work(
             unit_of_work_factory,
             correlation_id=correlation_id,
@@ -17868,6 +17934,123 @@ def build_context(request: Request, payload: Dict[str, Any]) -> Dict[str, Any]:
     return {"status": "built", "contextPacket": packet}
 
 
+def _declines_entire_question(answer: str) -> bool:
+    """Some providers put an outright refusal in the answer string.
+
+    Accept only a stand-alone denial of records plus inability to answer.
+    A second statement may explicitly rule out an unrelated event, but
+    a positive clause before or after the denial must not be erased.
+    """
+    first, _, tail = answer.partition("。")
+    if not re.fullmatch(
+        r"(?:(?:关于[^，,。！？；;]{1,64}|[^，,。！？；;]{1,64}这件事)[，,])?"
+        r"(?:我(?:这边|这里)?)?没有(?:相关|对应|可核对)的?(?:记录|记忆)[，,]"
+        r"(?:没法|无法|不能)(?:确认|核实|确定)[^，,。！？；;]{0,64}",
+        first,
+    ):
+        return False
+    comparison = tail.strip().removesuffix("。")
+    if not comparison:
+        return True
+    exclusion = re.fullmatch(
+        r"[^。！？；;]+[，,](?:和|与|跟)([^，,。！？；;]{2,32}?)(?:不是一回事|无关)",
+        comparison,
+    )
+    # A separate answer to another part of the question can itself end in
+    # a comparison. Only suppress a comparison about the declined subject.
+    subject = re.split(r"[，,]", first, maxsplit=1)[0]
+    return bool(
+        exclusion
+        and exclusion[1] in subject
+        and not re.search(r"但|不过|另外|至于|而是", comparison)
+    )
+
+
+def _legacy_gap_phrase(text: str) -> bool:
+    return (
+        "没有在记忆库里面寻找到" in text
+        or "未在记忆库中找到" in text
+        or ("还没有从" in text and "已确认的记忆中找到这个答案" in text)
+    )
+
+
+def _short_location_supported(first: str, query: str, evidence: str) -> Optional[bool]:
+    """Protect a short place answer only for a single, completed recovery.
+
+    This does not produce an answer. Shortening the general overlap test to
+    two characters would also accept a guess, or another object's location.
+    """
+    reply = re.fullmatch(
+        r"是?(?:从|在)([\u3400-\u9fff]{2,10}?)[里中]?找(?:到|着|出来)(?:的|了)?", first
+    )
+    question = re.search(
+        r"的([\u3400-\u9fff]{2,10}?)[，,]?(?:最后)?是?[从在]?哪(?:儿|里)找", query
+    )
+    if not reply or not question:
+        return None
+    item, place = question[1], reply[1]
+    if place in query or evidence.count(item) != 1:
+        return False
+    line = next(line for line in evidence.splitlines() if item in line)
+    # A negation in a separate fact need not negate a completed answer.
+    # Keep a direct affirmative clause unless the account is corrected.
+    if re.search(r"更正|其实|才发现|改口|[?？]", line):
+        return False
+    direct = re.search(
+        rf"[从在]{place}[里中]?找[到着出]了{item}(?=$|[，,。；;！])", line
+    )
+    if direct:
+        prefix = line[:direct.start()]
+        return (
+            (not prefix or prefix.startswith("我") or prefix.endswith("我"))
+            and not re.search(r"没|未|不|差点|险些|假如|如果|怀疑|以为|猜|可能|梦见|听说|希望", prefix)
+            and not re.search(r"并非|认错|不是|弄错|记错", line[direct.end():])
+        )
+    if re.search(r"没|未|不|差点|险些|假如|如果|怀疑", line):
+        return False
+    loss = re.match(
+        rf"^(?:\d{{4}}年[，,])?(?:我把(?:[\u3400-\u9fff]{{1,6}}(?:的|那[个件只块本把]))?)?"
+        rf"{item}弄?(?:掉进|落入|掉入|落在)了?{place}[里中]?[，,。]",
+        line,
+    )
+    if not loss:
+        return False
+    # Only an explicit recovery in the next sentence counts. Ignore a
+    # trailing reported belief as evidence, never an alternative outcome.
+    result = line[loss.end():].rstrip("。！")
+    if re.search(r"[。！？]|可能|假如|怀疑|听说|如果|原来|别的|另一", result):
+        return False
+    outcome = re.sub(r"[，,][^，,]*(?:以为|误认|猜测)[^，,]+$", "", result)
+    if re.search(r"在|从|移|又|把|以为|猜", outcome):
+        return False
+    return bool(re.fullmatch(
+        r"(?:后来|终于|清理时|翻找时|整理时)?找[到着]了"
+        r"|(?:[^，,找]{1,32}[，,])?找[到着]的时候[^，,]+",
+        outcome,
+    ))
+
+
+def _has_answer_before_legacy_gap(text: str, query: str, context: str) -> bool:
+    """Guard against erasing a partial reply, not a test of semantic truth."""
+    first, end, rest = text.partition("。")
+    if not end or not _legacy_gap_phrase(rest) or _legacy_gap_phrase(first):
+        return False
+    if any(c in first for c in "?？"):
+        return False
+    # Ignore headers, provenance and words merely copied from the question.
+    evidence = "\n".join(
+        line for line in context.splitlines()
+        if not line.startswith(("[", "referenceContext="))
+    )
+    location = _short_location_supported(first, query, evidence)
+    if location is not None:
+        return location
+    return any(
+        phrase not in query and phrase in evidence
+        for phrase in re.findall(r"(?=([\u3400-\u9fff]{4}))", first)
+    )
+
+
 @app.post("/echo/answers")
 def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONResponse:
     owner_subject_id, payload = _principal_owned_payload(request, payload)
@@ -18106,6 +18289,7 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
                     fallback_reason = "openDomainMemoryGapContractViolation"
                     answer_service_fallback = True
         except Exception as exc:
+            invalid_answer = isinstance(exc, InvalidFormalEchoAnswer)
             _record_provider_cost_attempt(
                 request,
                 provider="deepseek",
@@ -18113,10 +18297,10 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
                 unit_type="request",
                 units=1,
                 state="failed",
-                reason="providerCallFailed",
+                reason="invalidFormalAnswer" if invalid_answer else "providerCallFailed",
                 started_at=provider_started_at,
             )
-            if not requires_authorized_memory or owner_truth_query_gap:
+            if invalid_answer or not requires_authorized_memory or owner_truth_query_gap:
                 answer_text = "回响服务暂时不可用，请稍后再试。"
                 provider = "service-fallback"
                 answer_service_fallback = True
@@ -18128,7 +18312,7 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
                     persona_name=str(payload.get("personaName") or ""),
                 )
                 provider = "memory-extractive-fallback"
-            fallback_reason = "providerUnavailable"
+            fallback_reason = "invalidFormalAnswer" if invalid_answer else "providerUnavailable"
     else:
         neutral_response = safety.get("neutralResponse") if isinstance(safety, dict) else None
         answer_text = str(
@@ -18141,16 +18325,6 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
     if answer_text.startswith(DeepSeekEchoAnswerProxy.memory_gap_marker):
         memory_gap = True
         answer_text = answer_text[len(DeepSeekEchoAnswerProxy.memory_gap_marker) :].strip()
-    if provider_effects_allowed and not memory_gap:
-        memory_gap = (
-            "没有在记忆库里面寻找到" in answer_text
-            or "未在记忆库中找到" in answer_text
-            or (
-                "还没有从" in answer_text
-                and "已确认的记忆中找到这个答案" in answer_text
-            )
-        )
-
     generation = packet.get("generationContext") or {}
     raw_source_refs = generation.get("sourceRefs") or []
     citations = []
@@ -18171,6 +18345,27 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
         in {"archive", "kbFact", "care", "ownerTruthMemoryProjection"}
         for citation in citations
     )
+    gap_reason = "explicit_gap" if memory_gap else "ordinary"
+    if (
+        not memory_gap
+        and provider == "deepseek"
+        and requires_authorized_memory
+        and persona_scope == "personal"
+        and packet.get("contextVersion") == "echo-context-v4-owner"
+        and _declines_entire_question(answer_text)
+    ):
+        memory_gap = True
+        gap_reason = "declared_no_record"
+    if provider_effects_allowed and not memory_gap and _legacy_gap_phrase(answer_text):
+        # Explicit <MEMORY_GAP> still wins, including with unrelated citations.
+        memory_gap = not (
+            provider == "deepseek"
+            and persona_scope == "personal"
+            and packet.get("contextVersion") == "echo-context-v4-owner"
+            and any(c["source"] == "ownerTruthMemoryProjection" for c in citations)
+            and _has_answer_before_legacy_gap(answer_text, query, str(generation.get("text") or ""))
+        )
+        gap_reason = "legacy_gap" if memory_gap else "legacy_partial"
     if memory_gap and provider_effects_allowed:
         if persona_scope == "family":
             answer_text = (
@@ -18216,6 +18411,12 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
             answer_id = audit.answer_id
         except OwnerTruthMemoryProjectionError as error:
             raise _owner_truth_answer_citation_http_error(error) from error
+
+    if provider == "deepseek" and persona_scope == "personal" and requires_authorized_memory:
+        logger.info(
+            "echoGrounding reason=%s selected=%d returned=%d",
+            gap_reason, len(raw_source_refs), len(citations),
+        )
 
     conversation_context_summary = None
     if text_conversation_context is not None:

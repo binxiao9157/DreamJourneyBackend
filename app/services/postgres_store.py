@@ -1059,7 +1059,10 @@ class PostgresStore:
             outcome = "deduplicated"
         if row is None:
             raise RuntimeError("evidence event insert did not produce a receipt")
-        stored_expires_at = self._iso_value(row.get("expires_at")) if row.get("expires_at") else None
+        stored_expires_at = (
+            normalize_evidence_timestamp(self._iso_value(row["expires_at"]))
+            if row.get("expires_at") else None
+        )
         if any(
             (
                 str(row.get("payload_hash") or "") != payload_hash,
@@ -2190,6 +2193,35 @@ class PostgresStore:
             )
             updated = cursor.fetchone()
         return None if updated is None else deepcopy(updated["payload"])
+
+    def live_owner_projection_pending(self, owner_id: str) -> bool:
+        """Scheduling hint only. Never use this read to authorize or issue a ticket."""
+        row = self._fetchone(
+            """
+            SELECT 1
+            FROM owner_truth.vaults v
+            LEFT JOIN owner_truth.memory_projection_checkpoints c
+              ON c.vault_id = v.vault_id AND c.authority_epoch = v.authority_epoch
+            WHERE v.vault_id = %s AND v.owner_subject_id = v.vault_id
+              AND v.status = 'active'
+              AND (c.vault_id IS NULL OR c.state = 'rebuilding')
+              AND COALESCE((
+                  SELECT rights_state FROM owner_truth.projection_rights_events
+                  WHERE vault_id = v.vault_id AND authority_epoch = v.authority_epoch
+                  ORDER BY revision DESC LIMIT 1
+              ), 'active') = 'active'
+              AND EXISTS (
+                  SELECT 1 FROM async_effects.jobs j
+                  WHERE j.vault_id = v.vault_id AND j.owner_subject_id = v.owner_subject_id
+                    AND j.authority_epoch = v.authority_epoch
+                    AND j.job_type = 'ownerTruth.memoryProjection.rebuild'
+                    AND j.state IN ('pending', 'leased', 'retryWait')
+                    AND j.cancel_requested_at IS NULL
+              )
+            """,
+            (owner_id,),
+        )
+        return row is not None
 
     def is_realtime_voice_auth_session_active(
         self,

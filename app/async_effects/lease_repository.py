@@ -435,7 +435,9 @@ class InMemoryAsyncEffectLeaseRepository:
             }
             return self._lease_from_job(job, attempt_id=attempt_id)
 
-    def load_intent(self, lease: AsyncEffectJobLease) -> AsyncEffectIntent:
+    def load_intent(
+        self, lease: AsyncEffectJobLease, *, allow_heartbeat: bool = False
+    ) -> AsyncEffectIntent:
         now = self._now()
         with self._lock:
             job = self._jobs.get(lease.job_id)
@@ -474,6 +476,7 @@ class InMemoryAsyncEffectLeaseRepository:
         outcome: str,
         error_code: str | None = None,
         terminal_reason_code: str | None = None,
+        expected_intent: AsyncEffectIntent | None = None,
     ) -> AsyncEffectJobCompletion:
         (
             job_state,
@@ -491,6 +494,8 @@ class InMemoryAsyncEffectLeaseRepository:
             job = self._jobs.get(lease.job_id)
             self._assert_active_lease(job, lease, now)
             assert job is not None
+            if expected_intent is not None and job.get("intent") != expected_intent:
+                raise AsyncEffectLeaseError("leased job intent changed during processing")
             attempt = self._attempts.get((lease.job_id, lease.attempt))
             if attempt is None or attempt.get("state") != "started":
                 raise AsyncEffectLeaseError("current job attempt is not active")
@@ -516,7 +521,9 @@ class InMemoryAsyncEffectLeaseRepository:
                 outbox_state="dispatched",
             )
 
-    def heartbeat(self, lease: AsyncEffectJobLease, *, lease_seconds: int) -> AsyncEffectJobLease:
+    def heartbeat(
+        self, lease: AsyncEffectJobLease, *, lease_seconds: int, enforce_wall_clock: bool = False
+    ) -> AsyncEffectJobLease:
         normalized_seconds = _normalize_lease_seconds(lease_seconds)
         now = self._now()
         with self._lock:
@@ -835,12 +842,19 @@ class PostgresAsyncEffectLeaseRepository:
             )
             return self._lease_from_row(row, attempt_id=attempt_id)
 
-    def load_intent(self, lease: AsyncEffectJobLease) -> AsyncEffectIntent:
+    def load_intent(
+        self, lease: AsyncEffectJobLease, *, allow_heartbeat: bool = False
+    ) -> AsyncEffectIntent:
         """Reconstruct exactly one immutable intent while the lease is current."""
 
+        # Projection rebuilds renew from a separate transaction. KEY SHARE
+        # permits non-key heartbeat updates while still excluding the FOR UPDATE
+        # claim path. Keep the stronger historical lock for all other callers.
+        job_lock = "KEY SHARE" if allow_heartbeat else "SHARE"
+        lease_clock = "clock_timestamp()" if allow_heartbeat else "NOW()"
         with self._cursor() as cursor:
             cursor.execute(
-                """
+                f"""
                 SELECT
                     job.job_id,
                     job.operation_id,
@@ -870,8 +884,9 @@ class PostgresAsyncEffectLeaseRepository:
                   AND job.lease_owner = %s
                   AND job.attempt = %s
                   AND job.cancel_requested_at IS NULL
-                  AND job.lease_until > NOW()
-                FOR SHARE OF job, operation, outbox
+                  AND job.lease_until > {lease_clock}
+                FOR {job_lock} OF job
+                FOR SHARE OF operation, outbox
                 """,
                 (lease.job_id, lease.worker_id, lease.attempt),
             )
@@ -945,6 +960,7 @@ class PostgresAsyncEffectLeaseRepository:
         outcome: str,
         error_code: str | None = None,
         terminal_reason_code: str | None = None,
+        expected_intent: AsyncEffectIntent | None = None,
     ) -> AsyncEffectJobCompletion:
         """Atomically terminalize a leased, internally consumed job.
 
@@ -964,23 +980,36 @@ class PostgresAsyncEffectLeaseRepository:
             error_code=error_code,
             terminal_reason_code=terminal_reason_code,
         )
+        lease_clock = "clock_timestamp()" if expected_intent is not None else "NOW()"
         with self._cursor() as cursor:
+            if expected_intent is not None:
+                # WHERE expressions can run before waiting for a row lock, and
+                # a lock-only blocker does not force PostgreSQL to re-evaluate
+                # them. Acquire the write lock before checking the live clock.
+                cursor.execute(
+                    "SELECT job_id FROM async_effects.jobs WHERE job_id = %s FOR NO KEY UPDATE",
+                    (lease.job_id,),
+                )
+                # The renewable lock permitted non-key updates. Recheck the
+                # original intent while holding the final write lock.
+                if self.load_intent(lease) != expected_intent:
+                    raise AsyncEffectLeaseError("leased job intent changed during processing")
             cursor.execute(
-                """
+                f"""
                 UPDATE async_effects.jobs
                 SET state = %s,
-                    terminal_at = NOW(),
+                    terminal_at = {lease_clock},
                     lease_owner = NULL,
                     lease_until = NULL,
                     heartbeat_at = NULL,
-                    updated_at = NOW()
+                    updated_at = {lease_clock}
                 WHERE job_id = %s
                   AND operation_id = %s
                   AND state = 'leased'
                   AND lease_owner = %s
                   AND attempt = %s
                   AND cancel_requested_at IS NULL
-                  AND lease_until > NOW()
+                  AND lease_until > {lease_clock}
                 RETURNING job_id, operation_id, attempt, state
                 """,
                 (job_state, lease.job_id, lease.operation_id, lease.worker_id, lease.attempt),
@@ -989,13 +1018,13 @@ class PostgresAsyncEffectLeaseRepository:
             if job is None:
                 self._raise_current_lease_error(cursor, lease)
             cursor.execute(
-                """
+                f"""
                 UPDATE async_effects.job_attempts
                 SET state = %s,
                     error_code = %s,
                     terminal_reason_code = %s,
-                    finished_at = NOW(),
-                    updated_at = NOW()
+                    finished_at = {lease_clock},
+                    updated_at = {lease_clock}
                 WHERE job_id = %s
                   AND operation_id = %s
                   AND attempt = %s
@@ -1014,12 +1043,12 @@ class PostgresAsyncEffectLeaseRepository:
             if cursor.fetchone() is None:
                 raise AsyncEffectLeaseError("current job attempt is not active")
             cursor.execute(
-                """
+                f"""
                 UPDATE async_effects.operations
                 SET state = %s,
                     attempt = %s,
-                    terminal_at = NOW(),
-                    updated_at = NOW()
+                    terminal_at = {lease_clock},
+                    updated_at = {lease_clock}
                 WHERE operation_id = %s AND state = 'accepted'
                 RETURNING operation_id
                 """,
@@ -1028,12 +1057,12 @@ class PostgresAsyncEffectLeaseRepository:
             if cursor.fetchone() is None:
                 raise AsyncEffectLeaseError("effect operation is not accepted for completion")
             cursor.execute(
-                """
+                f"""
                 UPDATE async_effects.outbox_events
                 SET state = 'dispatched',
                     attempt = %s,
-                    dispatched_at = NOW(),
-                    updated_at = NOW()
+                    dispatched_at = {lease_clock},
+                    updated_at = {lease_clock}
                 WHERE operation_id = %s AND state = 'pending'
                 RETURNING event_id
                 """,
@@ -1050,21 +1079,32 @@ class PostgresAsyncEffectLeaseRepository:
                 outbox_state="dispatched",
             )
 
-    def heartbeat(self, lease: AsyncEffectJobLease, *, lease_seconds: int) -> AsyncEffectJobLease:
+    def heartbeat(
+        self, lease: AsyncEffectJobLease, *, lease_seconds: int, enforce_wall_clock: bool = False
+    ) -> AsyncEffectJobLease:
         normalized_seconds = _normalize_lease_seconds(lease_seconds)
+        lease_clock = "clock_timestamp()" if enforce_wall_clock else "NOW()"
         with self._cursor() as cursor:
+            if enforce_wall_clock:
+                # WHERE expressions can run before waiting for a row lock, and
+                # a lock-only blocker does not force PostgreSQL to re-evaluate
+                # them. Acquire the write lock before checking the live clock.
+                cursor.execute(
+                    "SELECT job_id FROM async_effects.jobs WHERE job_id = %s FOR NO KEY UPDATE",
+                    (lease.job_id,),
+                )
             cursor.execute(
-                """
+                f"""
                 UPDATE async_effects.jobs
-                SET heartbeat_at = NOW(),
-                    lease_until = NOW() + (%s * INTERVAL '1 second'),
-                    updated_at = NOW()
+                SET heartbeat_at = {lease_clock},
+                    lease_until = {lease_clock} + (%s * INTERVAL '1 second'),
+                    updated_at = {lease_clock}
                 WHERE job_id = %s
                   AND state = 'leased'
                   AND lease_owner = %s
                   AND attempt = %s
                   AND cancel_requested_at IS NULL
-                  AND lease_until > NOW()
+                  AND lease_until > {lease_clock}
                 RETURNING job_id, operation_id, job_type, attempt, lease_owner, lease_until, heartbeat_at
                 """,
                 (normalized_seconds, lease.job_id, lease.worker_id, lease.attempt),

@@ -15,6 +15,7 @@ from app.domain.owner_truth.memory_projection import (
     OwnerTruthMemoryProjectionAccessDenied,
     OwnerTruthMemoryProjectionError,
 )
+from app.domain.owner_truth.projection_rights import OwnerTruthProjectionRightsError
 from app.domain.owner_truth.source_commands import OwnerTruthCommandContext
 from app.services.owner_truth_formal_memory import OwnerTruthFormalMemoryAccessDenied
 from app.services.owner_truth_memory_projection import OwnerTruthMemoryProjectionService
@@ -38,12 +39,12 @@ def require_owner_truth_derived_memory_access(
     """
 
     try:
-        snapshot = OwnerTruthMemoryProjectionService(store).read(context=context)
-    except (OwnerTruthMemoryProjectionAccessDenied, OwnerTruthMemoryProjectionError) as error:
+        allowed = OwnerTruthMemoryProjectionService(store).allows_derived_read(context=context)
+    except (OwnerTruthMemoryProjectionAccessDenied, OwnerTruthMemoryProjectionError, OwnerTruthProjectionRightsError) as error:
         raise OwnerTruthDerivedMemoryAccessDenied(
             "derived formal-memory views are unavailable"
         ) from error
-    if str(snapshot.get("rightsState") or "") != "active":
+    if not allowed:
         raise OwnerTruthDerivedMemoryAccessDenied(
             "derived formal-memory views are unavailable"
         )

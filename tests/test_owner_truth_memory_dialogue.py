@@ -15,6 +15,38 @@ class MemoryDialogueCueTests(unittest.TestCase):
     turns = [{'role':'user','text':'我大学备考时喝过咖啡。'},
              {'role':'assistant','text':'你后来停喝了两年。'}]
 
+    def test_complete_questions_keep_their_subject_even_after_a_different_turn(self):
+        for query in (
+            "那台做嫁妆的缝纫机原来是谁的？谁把机头扛回家的？",
+            "那台做嫁妆的缝纫机原来是谁的？谁把鸡头扛回家的？",
+            "这次展览的海报是谁画的？", "那一年我去了哪所学校？",
+            "然后我开始学游泳了", "刚才说错了，是室友搬的。",
+            "那是哪一年？还有新家是谁布置的？", "它的名字和祖父有关吗？",
+        ):
+            for enabled in (False, True):
+                with self.subTest(query=query, enabled=enabled):
+                    resolution = resolve_owner_truth_retrieval_query(
+                        query=query, recent_turns=self.turns, memory_dialogue_enabled=enabled,
+                    )
+                    self.assertEqual(resolution.retrieval_query, query)
+                    self.assertFalse(resolution.used_history)
+
+    def test_followup_uses_latest_concrete_turn_even_if_it_started_with_a_demonstrative(self):
+        current = "那本画册是什么时候出版的？"
+        history = self.turns + [
+            {"role": "user", "text": current},
+            {"role": "assistant", "text": "猜测的其他事件"},
+            {"role": "user", "text": "那是哪一年？"},
+        ]
+        for query in ("那，是哪一年？", "那一年呢？", "那后来呢？", "这是谁？", "然后呢？"):
+            with self.subTest(query=query):
+                result = resolve_owner_truth_retrieval_query(query=query, recent_turns=history)
+                self.assertTrue(result.used_history)
+                self.assertEqual(result.retrieval_query, current)
+                no_user = resolve_owner_truth_retrieval_query(query=query, recent_turns=self.turns[1:])
+                self.assertEqual(no_user.retrieval_query, query)
+                self.assertFalse(no_user.used_history)
+
     def test_followup_uses_user_context_not_model_invention(self):
         for query in ['后来呢？','那是哪一年？','是啊','嗯','为什么呢？']:
             with self.subTest(query=query):
@@ -87,6 +119,32 @@ class MemoryDialogueRouteTests(unittest.TestCase):
             response=fixture.client.post('/echo/answers',headers=self.headers,json=payload)
         self.assertEqual(response.status_code,200,response.text)
         return response.json(),provider
+
+    def test_default_route_new_subject_reaches_provider_with_its_own_formal_context(self):
+        fixture.main_module.settings = replace(
+            fixture.main_module.settings, owner_truth_memory_dialogue_enabled=False
+        )
+        self.fixture._seed_confirmed_school_memory(self.owner)
+        payload = self.fixture._payload(self.owner)
+        context = fixture.OwnerTruthCommandContext(
+            vault_id=self.owner, owner_subject_id=self.owner, actor_subject_id=self.owner,
+        )
+        session = "topic-switch"
+        fixture.OwnerTruthEchoConversationContextService(
+            fixture.main_module.store
+        ).record_answered_exchange(
+            context=context, product_session_id=session, request_id="previous-question",
+            user_text="弄丢的怀表是在哪里找到的？", assistant_text="今天聊了怀表。",
+        )
+        query = "那所大学我读的是什么专业，哪一年毕业的？"
+        payload.update(query=query, productSessionId=session, clientTurnId="switch-question")
+        with patch.object(DeepSeekEchoAnswerProxy, "request_answer", return_value="计算机专业。") as provider:
+            response = fixture.client.post("/echo/answers", headers=self.headers, json=payload)
+        self.assertEqual(response.status_code, 200, response.text)
+        provider.assert_called_once()
+        self.assertEqual(provider.call_args.kwargs["query"], query)
+        self.assertIn("2016 年从 A 大学计算机专业毕业", provider.call_args.kwargs["generation_context"])
+        self.assertEqual(response.json()["answer"]["memoryGrounding"]["outcome"], "grounded")
 
     def test_new_self_report_reaches_provider_when_no_related_memory(self):
         _,provider=self.call('我现在开始喜欢喝咖啡了')

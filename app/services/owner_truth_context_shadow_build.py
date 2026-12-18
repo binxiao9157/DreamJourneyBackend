@@ -20,6 +20,7 @@ from app.domain.owner_truth.search_documents import (
     OWNER_TRUTH_MEMORY_SEARCH_MAX_LIMIT,
     OWNER_TRUTH_MEMORY_SEARCH_RETRIEVAL_MODE,
     OwnerTruthMemorySearchReadError,
+    OwnerTruthMemorySearchHit,
 )
 from app.domain.owner_truth.source_commands import OwnerTruthCommandContext
 from app.services.owner_truth_context_shadow import (
@@ -27,7 +28,10 @@ from app.services.owner_truth_context_shadow import (
     OwnerTruthContextShadowReadService,
 )
 from app.services.owner_truth_memory_search_hybrid import OwnerTruthMemorySearchHybridRanker
-from app.services.owner_truth_memory_search_read import OwnerTruthMemorySearchReadService
+from app.services.owner_truth_memory_search_read import (
+    OwnerTruthMemorySearchReadService,
+    answer_hit_window,
+)
 from app.services.owner_truth_memory_projection import OwnerTruthMemoryProjectionStore
 
 
@@ -355,6 +359,17 @@ class OwnerTruthContextShadowBuildService:
                 fallback_reason=_FALLBACK_SEARCH_UNAVAILABLE,
             )
 
+        selected_by_version = {
+            str(item.get("memoryVersionId") or ""): item for item in selected_context
+        }
+        if (
+            not all(selected_by_version)
+            or len(selected_by_version) != len(selected_context)
+        ):
+            raise OwnerTruthContextShadowBuildError(
+                "Context selection contains invalid or duplicate MemoryVersion references"
+            )
+
         try:
             search = OwnerTruthMemorySearchReadService(
                 self._store,
@@ -363,6 +378,7 @@ class OwnerTruthContextShadowBuildService:
                 context=context,
                 query=query,
                 limit=OWNER_TRUTH_CONTEXT_QUERY_CANDIDATE_LIMIT,
+                answer_eligible_versions=frozenset(selected_by_version),
             )
         except OwnerTruthMemorySearchReadError as error:
             raise OwnerTruthContextShadowBuildError(
@@ -388,20 +404,9 @@ class OwnerTruthContextShadowBuildService:
         retrieval_mode = str(search.retrieval_mode or OWNER_TRUTH_CONTEXT_SHADOW_SELECTION_MODE_QUERY_TEXT_FALLBACK)
         semantic_ranking_available = bool(search.semantic_ranking_available)
 
-        selected_by_version = {
-            str(item.get("memoryVersionId") or ""): item for item in selected_context
-        }
-        if (
-            not all(selected_by_version)
-            or len(selected_by_version) != len(selected_context)
-        ):
-            raise OwnerTruthContextShadowBuildError(
-                "Context selection contains invalid or duplicate MemoryVersion references"
-            )
-
         ranked_selected: list[dict[str, Any]] = []
         selected_versions: set[str] = set()
-        limited_versions: set[str] = set()
+        eligible: list[OwnerTruthMemorySearchHit] = []
         for hit in search.hits:
             memory_version_id = hit.document.memory_version_id
             item = selected_by_version.get(memory_version_id)
@@ -425,10 +430,15 @@ class OwnerTruthContextShadowBuildService:
                 raise OwnerTruthContextShadowBuildError(
                     "SearchDocument hit failed authority or content revalidation"
                 )
-            if len(ranked_selected) >= OWNER_TRUTH_CONTEXT_QUERY_SELECTED_LIMIT:
-                limited_versions.add(memory_version_id)
-                continue
-            ranked = deepcopy(item)
+            eligible.append(hit)
+
+        for hit in answer_hit_window(
+            eligible,
+            query_plan.normalized_query,
+            limit=OWNER_TRUTH_CONTEXT_QUERY_SELECTED_LIMIT,
+        ):
+            memory_version_id = hit.document.memory_version_id
+            ranked = deepcopy(selected_by_version[memory_version_id])
             ranked["reason"] = "confirmed_current_memory_version_query_match"
             ranked["rank"] = {
                 "position": len(ranked_selected) + 1,
@@ -437,6 +447,7 @@ class OwnerTruthContextShadowBuildService:
             ranked_selected.append(ranked)
             selected_versions.add(memory_version_id)
 
+        limited_versions = {hit.document.memory_version_id for hit in eligible} - selected_versions
         query_filtered = deepcopy(filtered_context)
         for memory_version_id, item in selected_by_version.items():
             if memory_version_id in selected_versions:

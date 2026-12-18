@@ -202,14 +202,40 @@ class PostgresOwnerTruthMemorySearchDocumentProjectionRepository:
                     OWNER_TRUTH_SEARCH_DOCUMENT_PROJECTION_SCHEMA_VERSION,
                 ),
             )
+            # A new semantic group can change an existing document even
+            # without a new version. Compare the complete derived document.
+            prior = {doc.memory_id: doc for doc in stored.documents} if stored else {}
+            keep = {
+                doc.memory_id for doc in projection.documents
+                if prior.get(doc.memory_id) == doc
+            }
+            # Keep the old cascade semantics for checkpoint-bound vectors
+            # and their jobs, including those attached to unchanged text.
             cursor.execute(
                 """
-                DELETE FROM owner_truth.search_documents
-                WHERE vault_id = %s AND authority_epoch = %s
+                DELETE FROM owner_truth.search_documents AS doc
+                WHERE doc.vault_id = %s AND doc.authority_epoch = %s
+                  AND (
+                    NOT (doc.memory_id = ANY(%s::uuid[]))
+                    OR EXISTS (
+                        SELECT 1 FROM owner_truth.search_document_embeddings AS emb
+                        WHERE emb.vault_id = doc.vault_id AND emb.authority_epoch = doc.authority_epoch
+                          AND emb.memory_version_id = doc.memory_version_id
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM owner_truth.search_document_embedding_jobs AS job
+                        WHERE job.vault_id = doc.vault_id AND job.authority_epoch = doc.authority_epoch
+                          AND job.memory_version_id = doc.memory_version_id
+                    )
+                  )
+                RETURNING doc.memory_id
                 """,
-                (projection.vault_id, projection.authority_epoch),
+                (projection.vault_id, projection.authority_epoch, list(keep)),
             )
+            keep.difference_update(str(row["memory_id"]) for row in cursor.fetchall())
             for document in projection.documents:
+                if document.memory_id in keep:
+                    continue
                 cursor.execute(
                     """
                     INSERT INTO owner_truth.search_documents (
@@ -264,6 +290,9 @@ class PostgresOwnerTruthMemorySearchDocumentProjectionRepository:
     ) -> OwnerTruthSearchDocumentProjection | None:
         _assert_owner_context(context)
         with self._cursor() as cursor:
+            # Authorization must precede readiness: a missing index is not
+            # evidence that the caller owns this active Vault.
+            self._assert_active_vault(cursor, context=context, authority_epoch=None, lock=True)
             cursor.execute(
                 """
                 SELECT
@@ -293,6 +322,8 @@ class PostgresOwnerTruthMemorySearchDocumentProjectionRepository:
                 WHERE vault.vault_id = %s
                   AND vault.owner_subject_id = %s
                   AND vault.status = 'active'
+                  AND memory_checkpoint.state = 'ready'
+                  AND search_checkpoint.state = 'ready'
                 FOR SHARE OF vault, memory_checkpoint, memory_revision, search_checkpoint
                 """,
                 (context.vault_id, context.owner_subject_id),
@@ -411,7 +442,7 @@ class PostgresOwnerTruthMemorySearchDocumentProjectionRepository:
         cursor: Any,
         *,
         context: OwnerTruthCommandContext,
-        authority_epoch: int,
+        authority_epoch: int | None,
         lock: bool,
     ) -> None:
         cursor.execute(
@@ -426,7 +457,7 @@ class PostgresOwnerTruthMemorySearchDocumentProjectionRepository:
         if (
             vault is None
             or str(vault["owner_subject_id"]) != context.owner_subject_id
-            or int(vault["authority_epoch"]) != authority_epoch
+            or (authority_epoch is not None and int(vault["authority_epoch"]) != authority_epoch)
             or str(vault["status"]) != "active"
         ):
             raise OwnerTruthMemorySearchProjectionAccessDenied(

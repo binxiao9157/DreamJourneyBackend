@@ -245,6 +245,14 @@ class PostgresOwnerTruthMemoryProjectionRepository:
                 "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0)) AS locked",
                 (f"owner-truth-memory-projection:{context.vault_id}:{authority_epoch}",),
             )
+            # Fence the inputs before reading them. Otherwise a concurrent
+            # confirmation could stamp a newer revision on an older row set.
+            self._ensure_memory_revision(cursor, vault_id=context.vault_id)
+            memory_revision = self._memory_revision(
+                cursor,
+                vault_id=context.vault_id,
+                lock=True,
+            )
             inputs = self._load_current_inputs(
                 cursor,
                 context=context,
@@ -254,12 +262,6 @@ class PostgresOwnerTruthMemoryProjectionRepository:
                 cursor,
                 context=context,
                 authority_epoch=authority_epoch,
-            )
-            self._ensure_memory_revision(cursor, vault_id=context.vault_id)
-            memory_revision = self._memory_revision(
-                cursor,
-                vault_id=context.vault_id,
-                lock=True,
             )
             snapshot = build_ready_memory_projection(
                 vault_id=context.vault_id,
@@ -288,14 +290,20 @@ class PostgresOwnerTruthMemoryProjectionRepository:
                 and str(existing["rights_event_hash"]) == rights.event_hash
                 else "rebuilt"
             )
+            # The complete snapshot is still validated and hashed above. Only
+            # skip identical persisted rows under the same publication lock.
+            keep = self._matching_entries(cursor, snapshot) if existing is not None else set()
             cursor.execute(
                 """
                 DELETE FROM owner_truth.memory_projection_entries
                 WHERE vault_id = %s AND authority_epoch = %s
+                  AND NOT (memory_id = ANY(%s::uuid[]))
                 """,
-                (context.vault_id, authority_epoch),
+                (context.vault_id, authority_epoch, list(keep)),
             )
             for entry in snapshot["entries"]:
+                if entry["memoryId"] in keep:
+                    continue
                 cursor.execute(
                     """
                     INSERT INTO owner_truth.memory_projection_entries (
@@ -408,6 +416,42 @@ class PostgresOwnerTruthMemoryProjectionRepository:
             )
         return OwnerTruthMemoryProjectionResult(outcome=outcome, snapshot=snapshot)
 
+    def allows_derived_read(self, *, context: OwnerTruthCommandContext) -> bool:
+        """Check authority for views built directly from current formal versions.
+
+        Rights changes take the exclusive Vault lock. Keep its shared counterpart
+        and the existing ready-version fence, but never pin publication of the
+        independent checkpoint, entries or person model during profile derivation.
+        """
+        _assert_owner_context(context)
+        with self._cursor() as cursor:
+            vault = self._active_vault(cursor, context=context, lock=True)
+            epoch = int(vault["authority_epoch"])
+            rights = self._rights_snapshot(context=context, authority_epoch=epoch)
+            if (
+                not rights.projection_allowed
+                or rights.vault_id != context.vault_id
+                or rights.owner_subject_id != context.owner_subject_id
+                or rights.authority_epoch != epoch
+            ):
+                return False
+            cursor.execute(
+                """
+                SELECT r.revision
+                FROM owner_truth.memory_revisions AS r
+                WHERE r.vault_id = %s AND EXISTS (
+                    SELECT 1 FROM owner_truth.memory_projection_checkpoints AS c
+                    WHERE c.vault_id = r.vault_id AND c.authority_epoch = %s
+                      AND c.state = 'ready'
+                )
+                FOR SHARE OF r
+                """,
+                (context.vault_id, epoch),
+            )
+            # Missing/rebuilding projection does not revoke current formal facts.
+            cursor.fetchone()
+            return True
+
     def read(self, *, context: OwnerTruthCommandContext) -> dict[str, Any]:
         _assert_owner_context(context)
         with self._cursor() as cursor:
@@ -429,16 +473,12 @@ class PostgresOwnerTruthMemoryProjectionRepository:
                     rights_event_hash, memory_revision
                 FROM owner_truth.memory_projection_checkpoints
                 WHERE vault_id = %s AND authority_epoch = %s
+                  AND state = 'ready'
                 FOR SHARE
                 """,
                 (context.vault_id, authority_epoch),
             )
             checkpoint = cursor.fetchone()
-            memory_revision = self._memory_revision(
-                cursor,
-                vault_id=context.vault_id,
-                lock=True,
-            )
             if (
                 checkpoint is None
                 or str(checkpoint["owner_subject_id"]) != context.owner_subject_id
@@ -452,6 +492,11 @@ class PostgresOwnerTruthMemoryProjectionRepository:
                     rights_snapshot=rights,
                     rebuild_reason="projectionUnavailable",
                 )
+            memory_revision = self._memory_revision(
+                cursor,
+                vault_id=context.vault_id,
+                lock=True,
+            )
             if (
                 int(checkpoint["memory_revision"]) != memory_revision
                 or str(checkpoint["schema_version"])
@@ -637,9 +682,15 @@ class PostgresOwnerTruthMemoryProjectionRepository:
               ON version.vault_id = memory.vault_id
              AND version.memory_id = memory.id
              AND version.is_current = TRUE
-            JOIN owner_truth.sources AS source
-              ON source.vault_id = version.vault_id
-             AND source.id = version.source_id
+            -- Resolve the unique source for this version before filtering it.
+            -- With stale statistics a vault-wide join can otherwise pair every
+            -- active memory with every active source before checking the id.
+            JOIN LATERAL (
+                SELECT s.owner_subject_id, s.state, s.authority_epoch, s.source_version
+                FROM owner_truth.sources AS s
+                WHERE s.vault_id = version.vault_id AND s.id = version.source_id
+                LIMIT 1
+            ) AS source ON TRUE
             WHERE memory.vault_id = %s
               AND memory.owner_subject_id = %s
               AND memory.status = 'active'
@@ -724,6 +775,39 @@ class PostgresOwnerTruthMemoryProjectionRepository:
                 "a formal evidence source is unavailable or no longer current"
             )
 
+    def _matching_entries(self, cursor: Any, snapshot: Mapping[str, Any]) -> set[str]:
+        # Compare the full row, including evidence and visibility. The content
+        # hash alone cannot detect a changed source or a damaged derived row.
+        expected = {
+            entry["memoryId"]: {
+                "memory_version_id": entry["memoryVersionId"],
+                "version_number": entry["memoryVersion"],
+                "source_id": entry["sourceId"],
+                "source_version": entry["sourceVersion"],
+                "memory_kind": entry["memoryKind"],
+                "perspective_type": entry["perspectiveType"],
+                "epistemic_status": entry["epistemicStatus"],
+                "sensitivity": entry["sensitivity"],
+                "visibility": entry["visibility"],
+                "content_schema_version": entry["contentSchemaVersion"],
+                "content_hash": entry["contentHash"],
+                "payload": _payload_from_entry(entry),
+            }
+            for entry in snapshot["entries"]
+        }
+        cursor.execute(
+            """
+            SELECT prior.memory_id
+            FROM owner_truth.memory_projection_entries AS prior
+            JOIN jsonb_each(%s::jsonb) AS desired ON desired.key::uuid = prior.memory_id
+            WHERE prior.vault_id = %s AND prior.authority_epoch = %s
+              AND (to_jsonb(prior) - ARRAY['vault_id','authority_epoch','memory_id','created_at'])::text
+                  = desired.value::text
+            """,
+            self._adapt_params((expected, snapshot["vaultId"], snapshot["authorityEpoch"])),
+        )
+        return {str(row["memory_id"]) for row in cursor.fetchall()}
+
     def _load_stored_entries(
         self,
         cursor: Any,
@@ -759,6 +843,10 @@ class PostgresOwnerTruthMemoryProjectionRepository:
             row.get("payload"),
             field="MemoryVersion payload",
         )
+        # Reused rows do not run the INSERT trigger, so check both schema
+        # declarations even when the immutable version id is unchanged.
+        if row["memory_version_schema_version"] != payload.get("contentSchemaVersion"):
+            raise OwnerTruthMemoryProjectionError("inconsistent memory version schema")
         return OwnerTruthMemoryProjectionInput(
             memory_id=str(row["memory_id"]),
             memory_version_id=str(row["memory_version_id"]),
@@ -863,6 +951,21 @@ class OwnerTruthMemoryProjectionService:
         ):
             try:
                 return self._store.owner_truth_memory_projection_repository().rebuild(context=context)
+            except OwnerTruthCandidateReviewAccessDenied as error:
+                raise OwnerTruthMemoryProjectionAccessDenied(str(error)) from error
+
+    def allows_derived_read(self, *, context: OwnerTruthCommandContext) -> bool:
+        """Only for callers deriving from formal facts, never for serving an index."""
+        _assert_owner_context(context)
+        with self._request_unit_of_work(
+            correlation_id=f"owner-truth-derived-access-{context.vault_id}",
+            command_id=f"ownerTruthDerivedAccess:{context.vault_id}",
+        ):
+            try:
+                repository = self._store.owner_truth_memory_projection_repository()
+                if isinstance(repository, PostgresOwnerTruthMemoryProjectionRepository):
+                    return repository.allows_derived_read(context=context)
+                return repository.read(context=context).get("rightsState") == "active"
             except OwnerTruthCandidateReviewAccessDenied as error:
                 raise OwnerTruthMemoryProjectionAccessDenied(str(error)) from error
 

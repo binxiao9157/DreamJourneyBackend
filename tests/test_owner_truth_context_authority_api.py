@@ -117,7 +117,9 @@ class OwnerTruthContextAuthorityAPITests(unittest.TestCase):
         main_module.RELEASE_POLICY_COMMAND_GATE = ReleasePolicyCommandGate(service)
 
     @staticmethod
-    def _seed_confirmed_memory(owner_id: str) -> OwnerTruthCandidateSnapshot:
+    def _seed_confirmed_memory(
+        owner_id: str, *, statement: str = ""
+    ) -> OwnerTruthCandidateSnapshot:
         context = OwnerTruthCommandContext(
             vault_id=owner_id,
             owner_subject_id=owner_id,
@@ -129,12 +131,12 @@ class OwnerTruthContextAuthorityAPITests(unittest.TestCase):
                 command_id=f"context-authority-api-source-{source_id}",
                 source_id=source_id,
                 expected_version=0,
-                text="本人主动存入的回忆来源。",
+                text=statement or "本人主动存入的回忆来源。",
                 metadata={"origin": "context-authority-api-test"},
             ),
             context=context,
         )
-        content = {"summary": "已确认的个人回忆应进入闭环试点回响上下文。"}
+        content = {"summary": statement or "已确认的个人回忆应进入闭环试点回响上下文。"}
         candidate = OwnerTruthCandidateSnapshot(
             candidate_id=str(uuid4()),
             vault_id=owner_id,
@@ -534,3 +536,181 @@ class OwnerTruthContextAuthorityAPITests(unittest.TestCase):
             "owner_truth_context_search_unavailable_no_personal_memory",
             records[0]["fallbacks"],
         )
+
+    def test_owner_formal_provider_contract_at_http_boundary(self):
+        import httpx
+        from dataclasses import replace
+
+        owner, headers = self._login("13800139765")
+        self._seed_confirmed_memory(
+            owner, statement="1966年，我把父亲那块怀表弄掉进了米缸。母亲舀米找着了，父亲以为表在修表铺。"
+        )
+        self._enable_authenticated_owner_v4(owner)
+        payload = self._payload(owner)
+        payload["query"] = "我小时候弄丢的怀表，最后是从哪儿找出来的？"
+        settings = replace(
+            main_module.settings, deepseek_api_key="stub", deepseek_base_url="https://offline.invalid/test"
+        )
+        cases = (
+            ('{"answer":"是从米缸里找出来的。"}', "stop", "grounded"),
+            ('{"answer":"从米缸里找出来的。具体日期无法确认。"}', "stop", "grounded"),
+            ('{"answer":"你小时候弄丢怀表这件事，我这边没有相关记录，没法确认最后是从哪儿找出来的。另一条是眼镜，和怀表不是一回事。"}', "stop", "gap"),
+            ('{"answer":"关于你的车票，我没有对应的记忆，无法确认。"}', "stop", "gap"),
+            ('{"answer":"从米缸里找到的。其他事我没有相关记录，无法确认。"}', "stop", "grounded"),
+            ('{"answer":"我没有相关记录，无法确认日期。但位置是米缸。"}', "stop", "grounded"),
+            ('{"answer":"没有相关记录，无法确认日期，但确实是在米缸里。"}', "stop", "grounded"),
+            ('{"answer":"你说没有相关记录，无法确认。实际是在米缸里。"}', "stop", "grounded"),
+            ('{"answer":"我没有相关记录，无法确认日期。地点是米缸，和日期无关。"}', "stop", "grounded"),
+            ('{"answer":"关于车票，我没有对应的记忆，无法确认。但位置是米缸，和车票无关。"}', "stop", "grounded"),
+            ('{"answer":"我没有相关记录，无法确认日期。米缸和修表铺不是一回事。位置是米缸。"}', "stop", "grounded"),
+            ('{"answer":null}', "stop", "gap"),
+            ('{"answer":"<MEMORY_GAP>米缸"}', "stop", "fallback"),
+            ('{"answer":null,"answer":"米缸"}', "stop", "fallback"),
+            ('{"answer":"米缸","gap":true}', "stop", "fallback"),
+            ('{"answer":"米缸"}', "length", "fallback"),
+            ('{"answer":"米缸"}', None, "fallback"),
+            ('{"answer":false}', "stop", "fallback"),
+            ('{"answer":"null"}', "stop", "fallback"),
+            (r'{"answer":"\ud800"}', "stop", "fallback"),
+            ('{"answer":{}}', "stop", "fallback"),
+            ('{"answer":"  "}', "stop", "fallback"),
+            ('{"answer":"米缸"} 尾注', "stop", "fallback"),
+            ('{"answer":"米缸"', "stop", "fallback"),
+            ('{"answer":"' + '甲' * 1201 + '"}', "stop", "fallback"),
+            ('{}', "stop", "fallback"),
+        )
+        for raw, finish, outcome in cases:
+            sent = []
+
+            def handle(_transport, request):
+                sent.append(json.loads(request.content))
+                choice = {"message": {"content": raw}, "finish_reason": finish}
+                return httpx.Response(200, request=request, json={"choices": [choice]})
+
+            with self.subTest(raw=raw[:50], finish=finish), patch.object(
+                main_module, "settings", settings
+            ), patch.object(httpx.HTTPTransport, "handle_request", new=handle):
+                response = client.post("/echo/answers", headers=headers, json=payload)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(len(sent), 1)
+                answer = response.json()["answer"]
+                self.assertEqual(answer["memoryGrounding"]["outcome"], outcome)
+                self.assertEqual(len(answer["citations"]), int(outcome == "grounded"))
+                if outcome == "grounded":
+                    self.assertEqual(answer["text"], json.loads(raw)["answer"])
+                else:
+                    self.assertNotIn("米缸", answer["text"])
+                    self.assertNotIn("修表铺", answer["text"])
+                if outcome == "fallback":
+                    self.assertEqual(answer["provider"], "service-fallback")
+                    self.assertEqual(answer["fallbackReason"], "invalidFormalAnswer")
+                self.assertEqual(
+                    answer["memoryGrounding"]["handoff"], "ownerInterview" if outcome == "gap" else "none"
+                )
+                self.assertEqual(sent[0]["response_format"], {"type": "json_object"})
+                rules, prompt = [msg["content"] for msg in sent[0]["messages"]]
+                self.assertNotIn("<MEMORY_GAP>", rules)
+                self.assertNotIn("不要输出 JSON", rules)
+                self.assertIn("米缸", prompt)
+
+
+    def test_owner_formal_short_answer_and_gap_reasons(self):
+        owner, headers = self._login("13800139765")
+        self._seed_confirmed_memory(
+            owner, statement="1966年，我把父亲那块怀表弄掉进了米缸。母亲拿小茶盅一勺勺往外舀米，找着的时候表还走着，父亲却一直以为表在修表铺。"
+        )
+        self._enable_authenticated_owner_v4(owner)
+        payload = self._payload(owner)
+        payload["query"] = "我小时候弄丢的怀表，最后是从哪儿找出来的？"
+        for text, outcome, reason in (
+            ("从米缸里找到的。其他细节未在记忆库中找到。", "grounded", "legacy_partial"),
+            ("从修表铺里找到的。其他细节未在记忆库中找到。", "gap", "legacy_gap"),
+            ("<MEMORY_GAP>从米缸里找到的。", "gap", "explicit_gap"),
+            ("从米缸里找到的。", "grounded", "ordinary"),
+        ):
+            with self.subTest(text=text), patch.object(
+                main_module.DeepSeekEchoAnswerProxy, "request_answer", return_value=text
+            ) as provider, patch.object(main_module.logger, "info") as log:
+                response = client.post("/echo/answers", headers=headers, json=payload)
+                self.assertEqual(response.status_code, 200)
+                provider.assert_called_once()
+                self.assertIn("米缸", provider.call_args.kwargs["generation_context"])
+                answer = response.json()["answer"]
+                self.assertEqual(answer["memoryGrounding"]["outcome"], outcome)
+                self.assertEqual(len(answer["citations"]), int(outcome == "grounded"))
+                if outcome == "grounded":
+                    self.assertEqual(answer["text"], text)
+                else:
+                    self.assertNotIn("找到的", answer["text"])
+                decisions = [c.args for c in log.call_args_list if c.args[0].startswith("echoGrounding ")]
+                self.assertEqual(len(decisions), 1)
+                self.assertIn(reason, decisions[0])
+                self.assertNotIn("怀表", str(decisions))
+                self.assertNotIn("米缸", str(decisions))
+
+    def test_partial_location_requires_direct_same_event_evidence(self):
+        decide = main_module._has_answer_before_legacy_gap
+        question = "我丢的钥匙是在哪儿找到的？"
+        reply = "在花盆里找到的。其他信息未在记忆库中找到。"
+        header = "[confirmed-memory:abc|experience]\n"
+        for evidence, keep in (
+            ("钥匙掉进了花盆。清理时找到了。", True),
+            ("我在花盆里找到了钥匙。", True),
+            ("昨天下午，我在花盆里找到了钥匙。", True),
+            ("我昨天在花盆里找到了钥匙。", True),
+            ("我在花盆里找到了钥匙。后来就把它挂上了。", True),
+            ("我在花盆里找到了钥匙，花盆是蓝色的。", True),
+            ("我在花盆里找到了钥匙，但没有找到皮夹。", True),
+            ("我以为在花盆里找到了钥匙。", False),
+            ("我明明没有在花盆里找到钥匙。", False),
+            ("如果我在花盆里找到了钥匙。", False),
+            ("我在花盆里找到了钥匙，后来才发现认错了。", False),
+            ("钥匙掉进了花盆。没有找到。", False),
+            ("钥匙掉进了花盆。后来在抽屉里找到了。", False),
+            ("我以为钥匙掉进了花盆。后来找到了。", False),
+            ("钥匙差点掉进了花盆。后来找到了。", False),
+            ("我怀疑钥匙掉进了花盆。后来找到了。", False),
+            ("钥匙掉进了花盆。后来戒指找到了。", False),
+            ("钥匙掉进了花盆。后来找到的是别的东西。", False),
+            ("钥匙掉进了花盆。后来找到了。可并不在花盆里。", False),
+            ("钥匙掉进了花盆。更正，后来找到了，在抽屉。", False),
+            ("邻居家的钥匙掉进了花盆。后来找到了。", False),
+            ("钥匙丢了。戒指掉进了花盆。后来找到了。", False),
+            ("钥匙掉进了花盆。\n[confirmed-memory:b|experience]\n后来找到了。", False),
+            ("钥匙掉进了花盆。\nreferenceContext=后来找到了。", False),
+            ("钥匙掉进了花盆。后来找到了。\n[confirmed-memory:b|experience]\n钥匙落在车里。", False),
+        ):
+            with self.subTest(evidence=evidence):
+                self.assertEqual(decide(reply, question, header + evidence), keep)
+        self.assertFalse(decide(reply, "我丢的汽车钥匙是在哪儿找到的？", header + "门钥匙掉进了花盆。后来找到了。"))
+        self.assertFalse(decide(reply, "钥匙是从花盆里找出来的吗？", header + "钥匙掉进了花盆。找着了。"))
+
+    def test_legacy_gap_phrase_does_not_erase_earlier_answer_from_formal_context(self):
+        owner, headers = self._login("13800139765")
+        self._seed_confirmed_memory(owner)
+        self._enable_authenticated_owner_v4(owner)
+        payload = self._payload(owner)
+        payload["query"] = "我以前的个人回忆应进入哪里？什么时候？"
+        for text, outcome in (
+            ("你的个人回忆应进入闭环试点回响上下文。时间未在记忆库中找到。", "grounded"),
+            ("你的个人回忆应进入闭环试点回响上下文。时间没有在记忆库里面寻找到。", "grounded"),
+            ("你的个人回忆应进入闭环试点回响上下文。时间还没有从你已确认的记忆中找到这个答案。", "grounded"),
+            ("很抱歉。未在记忆库中找到。", "gap"),
+            ("你问的是个人回忆。未在记忆库中找到。", "gap"),
+            ("已查阅其他无关信息。未在记忆库中找到。", "gap"),
+            ("<MEMORY_GAP>你的个人回忆应进入闭环试点回响上下文。时间未知。", "gap"),
+        ):
+            with self.subTest(text=text), patch.object(
+                main_module.DeepSeekEchoAnswerProxy, "request_answer", return_value=text
+            ) as provider:
+                response = client.post("/echo/answers", headers=headers, json=payload)
+                self.assertEqual(response.status_code, 200)
+                provider.assert_called_once()
+                answer = response.json()["answer"]
+                self.assertEqual(answer["memoryGrounding"]["outcome"], outcome)
+                self.assertEqual(bool(answer["citations"]), outcome == "grounded")
+                if outcome == "grounded":
+                    self.assertEqual(answer["text"], text)
+                    self.assertEqual(answer["memoryGrounding"]["handoff"], "none")
+                else:
+                    self.assertEqual(answer["memoryGrounding"]["handoff"], "ownerInterview")
