@@ -72,4 +72,32 @@ PostgreSQL 用例 `tests.test_echo_context_read_postgres` 只接受专用
 
 ## 部署结果
 
-代码及测试已通过；固定提交、镜像、备份与部署后的验收结果在实际执行后补记，不以运行中的旧发布包替代新部署验收。
+- 业务代码提交：`629a7f7ed28a0a2c0ea02434f47a475ba99771f1`，已推送 `origin/main`。
+- 发布目录：`/opt/services/dreamjourney/releases/echo-hotfix-reconcile-20261219`。
+- 统一镜像：`dreamjourney-backend:629a7f7ed28a`，镜像短 ID `0802baa533e8`。
+- 镜像内 `app/`、`db/`、`scripts/` 的 1,011 个文件与该提交逐文件一致，`pip check` 通过。
+- 最终镜像再次通过 22 项隔离回归；临时 PostgreSQL 容器及 socket volume 已清理。
+- 8 个目标服务均通过部署前 schema 校验，6 个注册表 Worker 均通过 activation；没有新增迁移或启用关闭的 Worker。
+- API 已更新，线上 readiness smoke 通过 `database/schema/auth/incident ready`。
+- 北京时间 2026-12-19 10:55 完成 API、6 个注册表 Worker 及独立 biography Worker 的统一部署，8 个容器镜像均为 `sha256:0802baa533e89afeae977f93046b27efe5584e9588a20fdb66f508dc37aaca28`。
+- 逐个核验实际容器的环境变量、启动命令、入口、挂载、网络与资源配置，均与发布前快照一致；没有切换账号或自传处理作用域。
+- 全部目标容器运行中且重启数为 0，API 健康状态为 healthy；启动后的日志抽查未见 traceback。Worker 没有 HTTP healthcheck，不将其 running 状态冒充端到端业务验收。
+- 实际容器内 1,011 个程序文件的汇总校验值全部一致：`e9782b5647cdda9e08b5c4eddda17928423a3bfdd978d56469211654357cb75b`。
+- PostgreSQL、Redis、ClamAV、管理 API、管理 collector 的容器 ID、镜像和重启数均与发布前一致，没有重启或重建这些服务。
+- 部署前后分别运行线上 readiness smoke，均通过；数据库仍为 schema `0131`。
+
+### 备份与回滚
+
+- 部署前有效加密备份：`dj-20261219T024808Z-dd544271`，schema `0131`，已验证归档与 manifest。
+- 修正 `dreamjourney-db-backup.service.d/release.conf`，将工作目录、备份脚本和 `COMPOSE_FILE` 固定到本次发布，不再使用旧 `current` 目录里的迁移清单。
+- 修正后通过正式 systemd 服务再次生成备份：`dj-20261219T025008Z-07437969`，schema `0131`；服务退出码为 0，原定时器仍 active。
+- 凭据、加密配置和数据保留策略未更改；旧备份、旧镜像及原 systemd drop-in 保留。
+- 业务项目与自传项目各自的 `*.runtime.private.json`、`*.rollback.private.json` 存在本次发布目录，仅 root 可读，不纳入 Git。它们包含敏感环境配置，不得粘贴到日志或工单。
+- 后续运维应明确使用上述固定发布目录和项目对应配置，不应仅根据历史 `current` 符号链接判断运行版本。
+- 当前磁盘约剩 2.4GB，本轮未做历史文件或生产数据清理；需要单独安排容量维护。
+
+### 验收边界
+
+本次覆盖代码回仓、针对性单测、隔离 PostgreSQL、镜像一致性及线上基础就绪检查。
+没有发送真实短信、启动训练、调用生产语音合成，也不包含真机音质或听感验收。
+本地 voice_bench 未提交文件保持原样，不包含在本次提交中。
