@@ -163,7 +163,9 @@ class OwnerTruthContextAuthorityService:
         materialization: Mapping[str, Any],
         context: OwnerTruthCommandContext,
     ) -> dict[str, Any]:
-        bound = deepcopy(dict(materialization))
+        # Both callers pass newly built, request-local results. Only the
+        # authority changes here; packet export copies the rows separately.
+        bound = dict(materialization)
         authority = deepcopy(dict(bound.get("authority") or {}))
         retrieval = bound.get("retrieval")
         if not isinstance(retrieval, Mapping):

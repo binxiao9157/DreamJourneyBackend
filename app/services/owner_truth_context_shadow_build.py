@@ -183,8 +183,10 @@ class OwnerTruthContextShadowBuildService:
             self._store,
             enabled=self._enabled,
         ).read(context=context)
-        selected_context = deepcopy(list(shadow.get("selectedContext") or []))
-        filtered_context = deepcopy(list(shadow.get("filteredContext") or []))
+        # The shadow reader creates fresh rows for this build. Ranking only
+        # replaces top-level keys and never mutates nested proof fields.
+        selected_context = list(shadow.get("selectedContext") or [])
+        filtered_context = list(shadow.get("filteredContext") or [])
         state = str(shadow.get("state") or "")
 
         fallbacks: list[str] = []
@@ -438,7 +440,7 @@ class OwnerTruthContextShadowBuildService:
             limit=OWNER_TRUTH_CONTEXT_QUERY_SELECTED_LIMIT,
         ):
             memory_version_id = hit.document.memory_version_id
-            ranked = deepcopy(selected_by_version[memory_version_id])
+            ranked = dict(selected_by_version[memory_version_id])
             ranked["reason"] = "confirmed_current_memory_version_query_match"
             ranked["rank"] = {
                 "position": len(ranked_selected) + 1,
@@ -448,11 +450,11 @@ class OwnerTruthContextShadowBuildService:
             selected_versions.add(memory_version_id)
 
         limited_versions = {hit.document.memory_version_id for hit in eligible} - selected_versions
-        query_filtered = deepcopy(filtered_context)
+        query_filtered = list(filtered_context)
         for memory_version_id, item in selected_by_version.items():
             if memory_version_id in selected_versions:
                 continue
-            filtered = deepcopy(item)
+            filtered = dict(item)
             filtered.pop("rank", None)
             filtered["reason"] = (
                 "query_context_limit_exceeded"
@@ -482,9 +484,9 @@ class OwnerTruthContextShadowBuildService:
         selected_context: list[dict[str, Any]],
         filtered_context: list[dict[str, Any]],
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
-        unavailable_filtered = deepcopy(filtered_context)
+        unavailable_filtered = list(filtered_context)
         for item in selected_context:
-            filtered = deepcopy(item)
+            filtered = dict(item)
             filtered.pop("rank", None)
             filtered["reason"] = "query_retrieval_unavailable"
             unavailable_filtered.append(filtered)

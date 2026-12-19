@@ -13,6 +13,8 @@ from __future__ import annotations
 from copy import deepcopy
 from hashlib import sha256
 import json
+import logging
+from time import monotonic_ns
 from typing import Any, Mapping
 
 from app.services.echo_reference_grounding import render_reference_context, reference_context
@@ -127,6 +129,7 @@ class OwnerTruthContextMaterializationService:
         context: OwnerTruthCommandContext,
         payload: Mapping[str, Any] | None,
     ) -> dict[str, Any]:
+        started = monotonic_ns()
         shadow = OwnerTruthContextShadowBuildService(
             self._store,
             enabled=self._enabled,
@@ -135,6 +138,7 @@ class OwnerTruthContextMaterializationService:
             context=context,
             payload=payload,
         )
+        selected_at = monotonic_ns()
         authority = shadow.get("authority")
         retrieval = shadow.get("retrieval")
         if not isinstance(authority, Mapping) or not isinstance(retrieval, Mapping):
@@ -145,13 +149,19 @@ class OwnerTruthContextMaterializationService:
         state = str(authority.get("state") or "")
         typed_citations: list[dict[str, Any]] = []
         selected_context = deepcopy(list(shadow.get("selectedContext") or []))
-        filtered_context = deepcopy(list(shadow.get("filteredContext") or []))
+        # This per-call shadow is private. Pass through the rejected rows
+        # intact; the packet and public summaries still own separate copies.
+        filtered_context = list(shadow.get("filteredContext") or [])
         fallbacks = list(shadow.get("fallbacks") or [])
         generation_context = _empty_generation_context()
 
+        recheck_ns = None
         if state == "ready":
-            projection = OwnerTruthMemoryProjectionService(self._store).read(context=context)
-            if not self._projection_matches_authority(projection=projection, authority=authority):
+            recheck_started = monotonic_ns()
+            projection = OwnerTruthMemoryProjectionService(self._store).read_for_context(context=context)
+            matches = self._projection_matches_authority(projection=projection, authority=authority)
+            recheck_ns = monotonic_ns() - recheck_started
+            if not matches:
                 state = "rebuilding"
                 selected_context = []
                 typed_citations = []
@@ -178,7 +188,7 @@ class OwnerTruthContextMaterializationService:
                 "fallbacks": fallbacks,
             }
         )
-        return {
+        result = {
             "schemaVersion": OWNER_TRUTH_CONTEXT_MATERIALIZATION_SCHEMA_VERSION,
             "contextVersion": OWNER_TRUTH_CONTEXT_MATERIALIZATION_VERSION,
             "policyVersion": OWNER_TRUTH_CONTEXT_MATERIALIZATION_POLICY_VERSION,
@@ -221,6 +231,19 @@ class OwnerTruthContextMaterializationService:
                 "retrievalLatencyBudgetMet": bool(retrieval.get("latencyBudgetMet")),
             },
         }
+        finished = monotonic_ns()
+        if finished - started >= 1_000_000_000:
+            # Search is part of selection. Remaining includes rendering and hashing.
+            logging.getLogger(__name__).warning(
+                "echoContextSlow totalMs=%d selectionMs=%d withinSelectionSearchMs=%d "
+                "projectionRecheckMs=%s remainingMs=%d",
+                (finished - started) // 1_000_000,
+                (selected_at - started) // 1_000_000,
+                result["trace"]["retrievalLatencyMs"],
+                recheck_ns // 1_000_000 if recheck_ns is not None else None,
+                (finished - selected_at - (recheck_ns or 0)) // 1_000_000,
+            )
+        return result
 
     @staticmethod
     def _projection_matches_authority(

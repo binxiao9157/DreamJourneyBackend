@@ -1,4 +1,5 @@
 from app.services.echo_reference_grounding import REFERENCE_RULE
+from app.services.echo_provider_timing import observe_echo_http
 import json
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -2347,9 +2348,17 @@ class DeepSeekEchoAnswerProxy:
             if structured_answer else
             "回答控制在 220 个汉字以内。不要输出 JSON、Markdown 标题或来源编号。"
         )
+        # Echo already shows a persistent AI identity and returns aiDisclosure
+        # separately. The answer itself is also the Live speech input.
+        identity_rule = (
+            "始终使用简体中文。被问及身份或信息依据时如实说明。"
+            "直接回答，不要在答词中附加 AI 生成声明、授权记忆提示或固定落款。"
+            if normalized_scope == "personal" else
+            "始终使用简体中文，并让用户清楚这是 AI 生成的回答。"
+        )
         system_content = (
             "你是一个温和、简洁、诚实的中文对话助手。"
-            "始终使用简体中文，并让用户清楚这是 AI 生成的回答。"
+            f"{identity_rule}"
             f"{role_rule}"
             f"{PUBLIC_ANSWER_RULE}"
             f"{reference_rule}"
@@ -2441,20 +2450,40 @@ class DeepSeekEchoAnswerProxy:
             public_information=public_information,
             memory_retrieval_status=memory_retrieval_status,
         )
-        with httpx.Client(timeout=45) as client:
+        with observe_echo_http() as trace, httpx.Client(timeout=45) as client:
             response = client.post(
                 request["url"],
                 headers=request["headers"],
                 json=request["json"],
+                extensions={"trace": trace},
             )
             response.raise_for_status()
 
-        if "response_format" in request["json"]:
-            return self._decode_formal_answer(response)
-        answer = DeepSeekImageAnalysisProxy._extract_content(response.json()).strip()
-        if not answer:
-            raise ValueError("DeepSeek returned an empty Echo answer")
-        return answer[: self.maximum_answer_characters]
+        structured = "response_format" in request["json"]
+        if structured:
+            answer = self._decode_formal_answer(response)
+        else:
+            answer = DeepSeekImageAnalysisProxy._extract_content(response.json()).strip()
+            if not answer:
+                raise ValueError("DeepSeek returned an empty Echo answer")
+        if str(persona_scope or "personal").strip().lower() == "personal":
+            answer = self._without_generated_footer(answer, query)
+        return answer if structured else answer[: self.maximum_answer_characters]
+
+    @staticmethod
+    def _without_generated_footer(answer: str, query: str) -> str:
+        # Only a standalone, known closing notice. Never rewrite quoted memory
+        # content or remove an actual explanation of identity or uncertainty.
+        notice = re.search(
+            r"(?:^|(?<=[。！？.!?])\s*|\n[ \t]*)[（(]以上为\s*AI\s*根据已授权记忆生成的回答。?[）)]$",
+            answer,
+        )
+        if not notice or notice.group().strip() in query:
+            return answer
+        text = answer[:notice.start()].rstrip()
+        if not text:
+            raise InvalidFormalEchoAnswer()
+        return text
 
     @classmethod
     def _decode_formal_answer(cls, response: httpx.Response) -> str:

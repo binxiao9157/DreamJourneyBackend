@@ -89,6 +89,7 @@ def _citation_from_entry(entry: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(raw_citation, Mapping):
         raise OwnerTruthMemoryProjectionError("projection entry citation must be an object")
 
+    # Each row owns a fresh citation containing only validated scalar values.
     citation: dict[str, Any] = {
         "memoryVersion": _positive_int(entry.get("memoryVersion"), field="memoryVersion"),
     }
@@ -143,7 +144,7 @@ class OwnerTruthContextShadowReadService:
         if not self._enabled:
             return self._base_result(context=context, state="disabled")
 
-        projection = OwnerTruthMemoryProjectionService(self._store).read(context=context)
+        projection = OwnerTruthMemoryProjectionService(self._store).read_for_context(context=context)
         if str(projection.get("state") or "") != "ready":
             authority_epoch = projection.get("authorityEpoch")
             if isinstance(authority_epoch, bool) or not isinstance(authority_epoch, int):
@@ -276,7 +277,7 @@ class OwnerTruthContextShadowReadService:
                             "sourceId": citation["sourceId"],
                             "sourceVersion": citation["sourceVersion"],
                         },
-                        "citation": deepcopy(citation),
+                        "citation": citation,
                         "semanticGroupId": (
                             str(semantic_group.get("groupId") or "")
                             if semantic_group is not None
@@ -307,7 +308,7 @@ class OwnerTruthContextShadowReadService:
                         "sourceId": citation["sourceId"],
                         "sourceVersion": citation["sourceVersion"],
                     },
-                    "citation": deepcopy(citation),
+                    "citation": citation,
                     "semanticGroupId": (
                         str(semantic_group.get("groupId") or "")
                         if semantic_group is not None

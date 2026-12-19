@@ -452,7 +452,9 @@ class PostgresOwnerTruthMemoryProjectionRepository:
             cursor.fetchone()
             return True
 
-    def read(self, *, context: OwnerTruthCommandContext) -> dict[str, Any]:
+    def read(
+        self, *, context: OwnerTruthCommandContext, context_only: bool = False
+    ) -> dict[str, Any]:
         _assert_owner_context(context)
         with self._cursor() as cursor:
             vault = self._active_vault(cursor, context=context, lock=True)
@@ -529,9 +531,25 @@ class PostgresOwnerTruthMemoryProjectionRepository:
                     rights_snapshot=rights,
                     rebuild_reason="projectionInputsChanged",
                 )
-            cursor.execute(
+            # Context needs the full semantic groups and the model consistency
+            # fields, but never the duplicate biography or formal-memory bodies.
+            # Keep both reads, all entries, revision/rights fences and row locks.
+            model_query = (
+                """
+                SELECT projection_hash, source_hash, model_version, memory_count,
+                    jsonb_build_object(
+                        'modelVersion', payload->'modelVersion',
+                        'memoryCount', payload->'memoryCount',
+                        'semanticConsolidation', payload->'semanticConsolidation'
+                    ) AS payload
+                """
+                if context_only else
                 """
                 SELECT projection_hash, source_hash, model_version, memory_count, payload
+                """
+            )
+            cursor.execute(
+                model_query + """
                 FROM owner_truth.person_memory_projection_versions
                 WHERE vault_id = %s
                   AND authority_epoch = %s
@@ -970,13 +988,25 @@ class OwnerTruthMemoryProjectionService:
                 raise OwnerTruthMemoryProjectionAccessDenied(str(error)) from error
 
     def read(self, *, context: OwnerTruthCommandContext) -> dict[str, Any]:
+        return self._read(context=context, context_only=False)
+
+    def read_for_context(self, *, context: OwnerTruthCommandContext) -> dict[str, Any]:
+        """Private materialization input. Not a complete person-memory model."""
+        return self._read(context=context, context_only=True)
+
+    def _read(
+        self, *, context: OwnerTruthCommandContext, context_only: bool
+    ) -> dict[str, Any]:
         _assert_owner_context(context)
         with self._request_unit_of_work(
             correlation_id=f"owner-truth-memory-projection-read-{context.vault_id}",
             command_id=f"ownerTruthMemoryProjectionRead:{context.vault_id}",
         ):
             try:
-                return self._store.owner_truth_memory_projection_repository().read(context=context)
+                repository = self._store.owner_truth_memory_projection_repository()
+                if context_only and isinstance(repository, PostgresOwnerTruthMemoryProjectionRepository):
+                    return repository.read(context=context, context_only=True)
+                return repository.read(context=context)
             except OwnerTruthCandidateReviewAccessDenied as error:
                 raise OwnerTruthMemoryProjectionAccessDenied(str(error)) from error
 
