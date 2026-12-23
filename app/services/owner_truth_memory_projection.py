@@ -27,6 +27,7 @@ from app.domain.owner_truth.memory_projection import (
     restore_persisted_ready_memory_projection,
 )
 from app.domain.owner_truth.candidate_decisions import OwnerTruthCandidateReviewAccessDenied
+from app.domain.owner_truth.person_memory_model import PERSON_MEMORY_MODEL_ALGORITHM_VERSION
 from app.domain.owner_truth.projection_rights import OwnerTruthProjectionRightsSnapshot
 from app.domain.owner_truth.source_commands import OwnerTruthCommandContext
 from app.services.owner_truth_projection_rights import (
@@ -581,9 +582,10 @@ class PostgresOwnerTruthMemoryProjectionRepository:
                 WHERE vault_id = %s
                   AND authority_epoch = %s
                   AND is_current = TRUE
+                  AND payload->>'algorithmVersion' = %s
                 FOR SHARE
                 """,
-                (context.vault_id, authority_epoch),
+                (context.vault_id, authority_epoch, PERSON_MEMORY_MODEL_ALGORITHM_VERSION),
             )
             persisted_person_model = cursor.fetchone()
             persisted_person_model_payload = (

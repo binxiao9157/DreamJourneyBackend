@@ -16,6 +16,7 @@ import time
 from typing import Any, Mapping
 
 from app.domain.owner_truth.memory_projection import OwnerTruthMemoryProjectionError
+from app.domain.owner_truth.fact_scope import matches_scope
 from app.domain.owner_truth.search_documents import (
     OWNER_TRUTH_MEMORY_SEARCH_MAX_LIMIT,
     OWNER_TRUTH_MEMORY_SEARCH_RETRIEVAL_MODE,
@@ -432,7 +433,8 @@ class OwnerTruthContextShadowBuildService:
                 raise OwnerTruthContextShadowBuildError(
                     "SearchDocument hit failed authority or content revalidation"
                 )
-            eligible.append(hit)
+            if matches_scope(query, hit.document.search_text):
+                eligible.append(hit)
 
         for hit in answer_hit_window(
             eligible,

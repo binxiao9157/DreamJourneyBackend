@@ -21,6 +21,36 @@ class LiveRecoveryTests(unittest.TestCase):
         return self.apply('receipt',seconds,sequence=seq,messageId=f'm{seq}',commandId=f'c{seq}',
                           contentHash=sha256(text.encode()).hexdigest(),role='owner',**extra)
 
+    def test_owner_exclusion_follows_sequence_not_arrival_or_repeated_command(self):
+        import json
+        from app.domain.owner_truth.echo_exclusions import usable_turns
+        texts = {1:"喜欢书法。", 3:"喜欢蓝色。", 5:"上一句别记。", 7:"上一句别记。"}
+        for index in (1, 5, 7, 3):
+            self.receipt(index, text=texts[index], ownerText=texts[index])
+        before = deepcopy(self.record)
+        self.receipt(5, text=texts[5], ownerText=texts[5])
+        self.assertEqual(self.record, before)
+        self.assertNotIn("蓝色", json.dumps(self.record, ensure_ascii=False))
+        self.assertEqual(set(self.record["excludedTurns"]), {"3", "5", "7"})
+        turns = [dict(index=i, role="user", text=text) for i, text in texts.items()]
+        self.assertEqual(usable_turns(turns, for_memory=True), turns[:1])
+
+    def test_mixed_owner_exclusion_retains_only_the_identified_fragment(self):
+        from app.domain.owner_truth.echo_exclusions import usable_turns
+        text = "我很喜欢读书。我住在海边，这句别记。"
+        self.receipt(1, text=text, ownerText=text)
+        self.assertEqual(self.record["ownerEdits"]["1"]["keep"], [0, 7])
+        self.assertEqual(usable_turns([dict(index=1, role="user", text=text)], for_memory=True)[0]["text"],
+                         "我很喜欢读书。")
+        self.assertNotIn("1", self.record["excludedTurns"])
+
+    def test_stop_discards_only_the_instruction_and_never_treats_a_quote_as_a_command(self):
+        from app.domain.owner_truth.echo_exclusions import owner_instruction, owner_edit
+        for text in ("我先不聊了。", "这个话题先不聊了。", "我小时候的事先不聊了，换个话题吧。"):
+            self.assertEqual(owner_instruction(text), ("stop", ""))
+        self.assertEqual(owner_instruction("他跟我说“我先不聊了”。")[0], None)
+        self.assertEqual(owner_edit("我说错了，我")["keep"], [5, 6])
+
     def test_gap_is_not_maximum_sequence(self):
         for seq in (*range(1,63),64): self.receipt(seq)
         self.apply('close',finalSequence=64)

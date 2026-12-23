@@ -3180,6 +3180,8 @@ class DeepSeekEchoAnswerProxy:
         )
         if any(cue in normalized for cue in direct_memory_cues):
             return True
+        if re.search(r"我(?:是)?哪(?:一)?年.{0,12}(?:毕业|入学)", normalized):
+            return True
 
         personal_fact_cues = (
             "生日",

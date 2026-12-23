@@ -10,7 +10,8 @@ Formal facts remain independently selected from the current projection.
 from __future__ import annotations
 
 from contextlib import AbstractContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from hashlib import sha256
 from datetime import datetime, timedelta, timezone
 import json
 import re
@@ -18,6 +19,7 @@ from threading import RLock
 from typing import Any, Mapping, Protocol, Sequence
 
 from app.domain.owner_truth.source_commands import OwnerTruthCommandContext
+from app.domain.owner_truth.echo_exclusions import owner_instruction
 
 
 OWNER_TRUTH_ECHO_CONVERSATION_CONTEXT_SCHEMA_VERSION = (
@@ -142,6 +144,8 @@ class OwnerTruthEchoConversationTurn:
     request_id: str
     role: str
     text: str
+    evidence: tuple[dict, ...] = ()
+    exclusion: str = ""
 
     def __post_init__(self) -> None:
         if self.role not in {"user", "assistant"}:
@@ -156,9 +160,11 @@ class OwnerTruthEchoConversationTurn:
     def prompt_contract(self) -> dict[str, str]:
         return {"role": self.role, "text": self.text}
 
-    def persistence_contract(self) -> dict[str, str]:
+    def persistence_contract(self) -> dict[str, Any]:
         return {
             "requestId": self.request_id,
+            "evidence": list(self.evidence),
+            "exclusion": self.exclusion,
             "role": self.role,
             "text": self.text,
         }
@@ -175,7 +181,7 @@ class OwnerTruthEchoConversationContextSnapshot:
 
     @property
     def prompt_turns(self) -> list[dict[str, str]]:
-        return [item.prompt_contract() for item in self.turns]
+        return [item.prompt_contract() for item in self.turns if item.exclusion != "hidden"]
 
     def public_summary(self, *, source: str) -> dict[str, Any]:
         return {
@@ -183,7 +189,7 @@ class OwnerTruthEchoConversationContextSnapshot:
             "source": source,
             "state": self.state,
             "productSessionId": self.product_session_id,
-            "turnCount": len(self.turns),
+            "turnCount": len(self.prompt_turns),
             "revision": self.revision,
         }
 
@@ -205,6 +211,7 @@ class OwnerTruthEchoConversationContextRepository(Protocol):
         request_id: str,
         user_text: str,
         assistant_text: str,
+        evidence: tuple[dict, ...] = (),
     ) -> OwnerTruthEchoConversationContextSnapshot:
         ...
 
@@ -259,9 +266,80 @@ def _normalize_persisted_turns(value: Any) -> tuple[OwnerTruthEchoConversationTu
                 request_id=str(item.get("requestId") or ""),
                 role=str(item.get("role") or ""),
                 text=str(item.get("text") or ""),
+                evidence=tuple(item.get("evidence") or ()),
+                exclusion=str(item.get("exclusion") or ("hidden" if "evidence" not in item else "")),
             )
         )
     return _bounded_turns(turns)
+
+
+def _merge_exchange(existing, user, assistant, original, evidence):
+    action, allowed = owner_instruction(original)
+    if action:
+        if action in {"previous", "correct"}:
+            last = next((turn for turn in reversed(existing) if turn.role == "user"), None)
+            if last and last.exclusion != "hidden":
+                existing = tuple(turn for turn in existing if turn.request_id != last.request_id)
+                existing += (replace(last, text="[withheld]", exclusion="hidden", evidence=()),)
+        elif action in {"stop", "clarify"}:
+            existing = ()
+        user = replace(user, text=allowed or "[withheld]", exclusion=action if allowed else "hidden")
+        return _bounded_turns((*existing, user))
+    return _bounded_turns((*existing, user, replace(assistant, evidence=tuple(evidence))))
+
+
+def answer_evidence(store, owner, refs, materialization):
+    # The self persona line carries only scope/lifecycle, never a stored fact.
+    refs = [r for r in refs if not (
+        r.get("source") == "persona" and r.get("refId") == f"persona:personal:{owner}"
+    )]
+    materialization = materialization or {}
+    authority = materialization.get("authority") or {}
+    evidence = [dict(source="projection", refId=c["memoryVersionId"], sourceId=c["sourceId"],
+                     sourceVersion=c["sourceVersion"], authorityEpoch=authority.get("authorityEpoch"),
+                     checkpoint=authority.get("projectionCheckpoint"))
+                for c in materialization.get("typedCitations", [])]
+    if any(r.get("source") == "archive" for r in refs):
+        archives = _archive_versions(store, owner)
+        evidence.extend(dict(source="archive", refId=r["refId"], version=archives.get(r["refId"]))
+                        for r in refs if r.get("source") == "archive")
+    if any(r.get("source") not in {"archive", "ownerTruthMemoryProjection"} for r in refs) or (
+        refs and not evidence
+    ):
+        evidence.append({"source": "unverified"})
+    return tuple(evidence)
+
+
+def _archive_versions(store, owner):
+    from app.services.context_packet import ContextPacketBuilder
+    return {item["id"]: sha256(json.dumps(item, sort_keys=True, default=str).encode()).hexdigest()
+            for item in store.list_archive_items(owner) if ContextPacketBuilder._generation_allowed(item)}
+
+
+def invalid_evidence(store, context, evidence):
+    from app.services.owner_truth_memory_projection import OwnerTruthMemoryProjectionService
+    from app.domain.owner_truth.memory_projection import OwnerTruthMemoryProjectionError
+    archives, projection = None, None
+    def current(item):
+        nonlocal archives, projection
+        if not isinstance(item, dict):
+            return False
+        if item.get("source") == "archive":
+            if archives is None:
+                archives = _archive_versions(store, context.owner_subject_id)
+            return bool(item.get("version")) and archives.get(item.get("refId")) == item["version"]
+        if item.get("source") != "projection":
+            return False
+        if projection is None:
+            try:
+                projection = OwnerTruthMemoryProjectionService(store).read_for_citation_check(context=context)
+            except OwnerTruthMemoryProjectionError:
+                projection = {}
+        return (projection.get("state") == "ready" and item.get("checkpoint")
+                and item["checkpoint"] == projection.get("checkpoint")
+                and item.get("authorityEpoch") == projection.get("authorityEpoch"))
+
+    return [ref for ref in evidence if not current(ref)]
 
 
 def _bounded_turns(
@@ -273,7 +351,9 @@ def _bounded_turns(
         or sum(len(item.text) for item in bounded)
         > OWNER_TRUTH_ECHO_CONVERSATION_MAX_TOTAL_CHARS
     ):
-        bounded.pop(0)
+        oldest = bounded.pop(0)
+        if bounded and bounded[0].request_id == oldest.request_id:
+            bounded.pop(0)
     return tuple(bounded)
 
 
@@ -326,6 +406,7 @@ class InMemoryOwnerTruthEchoConversationContextRepository:
         request_id: str,
         user_text: str,
         assistant_text: str,
+        evidence: tuple[dict, ...] = (),
     ) -> OwnerTruthEchoConversationContextSnapshot:
         _assert_owner_context(context)
         product_session_id = _nonblank(
@@ -355,7 +436,7 @@ class InMemoryOwnerTruthEchoConversationContextRepository:
                     revision=existing.revision,
                     state="deduplicated",
                 )
-            turns = _bounded_turns((*existing.turns, user_turn, assistant_turn))
+            turns = _merge_exchange(existing.turns, user_turn, assistant_turn, user_text, evidence)
             revision = existing.revision + 1
             self._records[key] = {
                 "turns": [item.persistence_contract() for item in turns],
@@ -431,6 +512,7 @@ class PostgresOwnerTruthEchoConversationContextRepository:
         request_id: str,
         user_text: str,
         assistant_text: str,
+        evidence: tuple[dict, ...] = (),
     ) -> OwnerTruthEchoConversationContextSnapshot:
         _assert_owner_context(context)
         product_session_id = _nonblank(
@@ -483,7 +565,7 @@ class PostgresOwnerTruthEchoConversationContextRepository:
                     revision=int(row["revision"]),
                     state="deduplicated",
                 )
-            turns = _bounded_turns((*existing, *new_turns))
+            turns = _merge_exchange(existing, *new_turns, user_text, evidence)
             revision = 1 if row is None else int(row["revision"]) + 1
             payload = [item.persistence_contract() for item in turns]
             if row is None:
@@ -570,10 +652,17 @@ class OwnerTruthEchoConversationContextService:
             correlation_id=f"owner-truth-echo-context-read-{context.vault_id}",
             command_id="ownerTruthEchoConversationContextRead",
         ):
-            return self._store.owner_truth_echo_conversation_context_repository().read(
+            snapshot = self._store.owner_truth_echo_conversation_context_repository().read(
                 context=context,
                 product_session_id=product_session_id,
             )
+            invalid = invalid_evidence(self._store, context, [ref for t in snapshot.turns for ref in t.evidence])
+            # A question may quote the same evidence as its now-ineligible answer.
+            excluded = {turn.request_id for turn in snapshot.turns
+                        if any(ref in invalid for ref in turn.evidence)}
+            return replace(snapshot, turns=tuple(
+                turn for turn in snapshot.turns if turn.request_id not in excluded
+            ))
 
     def record_answered_exchange(
         self,
@@ -583,6 +672,7 @@ class OwnerTruthEchoConversationContextService:
         request_id: str,
         user_text: str,
         assistant_text: str,
+        evidence: tuple[dict, ...] = (),
     ) -> OwnerTruthEchoConversationContextSnapshot:
         _assert_owner_context(context)
         with self._store.request_unit_of_work(
@@ -595,6 +685,7 @@ class OwnerTruthEchoConversationContextService:
                 request_id=request_id,
                 user_text=user_text,
                 assistant_text=assistant_text,
+                evidence=evidence,
             )
 
 

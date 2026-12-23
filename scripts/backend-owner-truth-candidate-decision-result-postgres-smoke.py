@@ -316,6 +316,13 @@ def main() -> None:
         verified = migrator.verify()
         require(verified["status"] == "ready", "migration head must verify")
         install_transaction_fault_probe(test_dsn)
+        # Synthetic accounts must satisfy the same occupied-seat check as the Live fixture.
+        with psycopg.connect(test_dsn) as connection:
+            for phone in ("13900000931", "13900000932"):
+                connection.execute(
+                    "INSERT INTO registration_records(kind,id,payload) VALUES ('seats',%s,%s)",
+                    (main_module.stable_user_id(phone), json.dumps({"status": "occupied", "source": "decision-smoke"})),
+                )
 
         store = PostgresStore(dsn=test_dsn, pool_min_size=1, pool_max_size=8)
         store.open_pool(wait=True)

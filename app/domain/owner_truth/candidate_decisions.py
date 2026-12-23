@@ -31,6 +31,7 @@ from .ontology import (
     OWNER_TRUTH_SCHEMA_VERSION_V5,
     canonicalize_memory_payload,
     reextract_owner_corrected_memory_payload,
+    merge_owner_facet_edits,
     validate_memory_payload,
 )
 from .source_commands import OwnerTruthCommandAuthorizationCapture, OwnerTruthCommandContext
@@ -348,7 +349,7 @@ class OwnerTruthCandidateReviewCommand:
             else:
                 corrected_value = canonicalize_memory_payload(
                     kind=candidate.memory_kind,
-                    payload=corrected_value,
+                    payload=merge_owner_facet_edits(candidate.content, corrected_value),
                     schema_version=self.corrected_value_schema_version,
                 )
             validation = validate_memory_payload(

@@ -82,6 +82,7 @@ class OwnerTruthMemoryActivationResult:
     memory_version: int | None
     authority_epoch: int | None
     content_hash: str | None
+    change_set_operation: str | None = None
 
 
 def build_memory_activation_plan(

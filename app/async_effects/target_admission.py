@@ -515,6 +515,20 @@ class PostgresOwnerTruthSourceTargetAdmissionRepository:
                 (intent.target.vault_id, source_id),
             )
             source_row = cursor.fetchone()
+            if source_row and intent.job_type == "ownerTruth.live.recoverySnapshot":
+                # A late control can withdraw a turn after snapshot creation.
+                # Recheck on every attempt and when committing the Candidate.
+                cursor.execute("""SELECT r.coordinates->'excludedTurns' AS excluded
+                    FROM owner_truth.live_recovery_snapshots p
+                    JOIN owner_truth.live_recovery_sessions r ON r.session_id=p.session_id
+                    WHERE p.source_id=%s AND r.vault_id=%s AND r.owner_subject_id=%s
+                      AND r.authority_epoch=%s FOR SHARE OF r""",
+                    (source_id, intent.target.vault_id, intent.target.owner_subject_id, intent.target.authority_epoch))
+                session = cursor.fetchone()
+                turns = (source_row.get("metadata") or {}).get("conversationTurns", [])
+                if session is None or any(str(t["index"]) in (session["excluded"] or {})
+                                          for t in turns if t["role"] == "user"):
+                    return _blocked(intent, "sourceCandidateExtractionDisabled")
         vault = None
         if vault_row is not None:
             vault = _VaultSnapshot(

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from hashlib import sha256
 import json
 import unittest
@@ -17,7 +18,11 @@ from app.domain.owner_truth.contracts import (
     PerspectiveType,
     SensitivityLevel,
 )
-from app.domain.owner_truth.ontology import OWNER_TRUTH_SCHEMA_VERSION_V2
+from app.domain.owner_truth.ontology import (
+    OWNER_TRUTH_SCHEMA_VERSION_V2,
+    OWNER_TRUTH_SCHEMA_VERSION_V5,
+    enrich_memory_payload_v5,
+)
 from app.domain.owner_truth.source_commands import OwnerTruthCommandContext
 from app.services.in_memory_store import InMemoryStore
 from app.services.owner_truth_candidate_review import OwnerTruthCandidateReviewService
@@ -65,10 +70,16 @@ class OwnerTruthFormalMemoryTests(unittest.TestCase):
         self.review = OwnerTruthCandidateReviewService(self.store)
         self.service = OwnerTruthFormalMemoryService(self.store)
 
-    def _activate(self, summary: str, *, place: str, created_at: str) -> tuple[str, str]:
+    def _activate(self, summary: str, *, place: str, created_at: str, v5: bool = False) -> tuple[str, str]:
         source_id = str(uuid4())
         candidate_id = str(uuid4())
         content = _content(summary, place=place)
+        schema = OWNER_TRUTH_SCHEMA_VERSION_V5 if v5 else OWNER_TRUTH_SCHEMA_VERSION_V2
+        if v5:
+            content = enrich_memory_payload_v5(
+                kind=MemoryKind.EXPERIENCE, payload={"event": summary, "facets": content["facets"]},
+                memory_subject_id=self.context.owner_subject_id, claim_subject_id=self.context.owner_subject_id,
+            )
         candidate = OwnerTruthCandidateSnapshot(
             candidate_id=candidate_id,
             vault_id=self.context.vault_id,
@@ -83,16 +94,17 @@ class OwnerTruthFormalMemoryTests(unittest.TestCase):
             authority_epoch=0,
             row_version=1,
             content_hash=_digest(content),
-            content_schema_version=OWNER_TRUTH_SCHEMA_VERSION_V2,
+            content_schema_version=schema,
             payload={
                 "schemaVersion": "owner-truth-candidate-v1",
                 "candidateKind": "experience",
                 "content": content,
-                "contentSchemaVersion": OWNER_TRUTH_SCHEMA_VERSION_V2,
+                "contentSchemaVersion": schema,
                 "evidenceRefs": [{"sourceId": source_id, "sourceVersion": 1}],
             },
         )
         self.store.owner_truth_candidate_review_repository().seed(candidate, created_at=created_at)
+        proposal = self.review.preview_changeset(context=self.context, candidate_id=candidate_id) if v5 else None
         result = self.review.decide_and_activate(
             command=OwnerTruthCandidateReviewCommand(
                 command_id=f"activate-{candidate_id}",
@@ -100,12 +112,46 @@ class OwnerTruthFormalMemoryTests(unittest.TestCase):
                 expected_candidate_version=1,
                 action=CandidateReviewAction.ACCEPT,
                 corrected_value=None,
-                corrected_value_schema_version=OWNER_TRUTH_SCHEMA_VERSION_V2,
+                corrected_value_schema_version=schema,
+                expected_change_set_id=proposal.change_set.change_set_id if proposal else None,
+                expected_proposal_hash=proposal.proposal_hash if proposal else None,
+                expected_memory_revision=proposal.change_set.base_memory_revision if proposal else None,
                 reason_code="ownerReviewed",
             ),
             context=self.context,
         )
         return result.memory_activation.memory_id or "", result.memory_activation.memory_version_id or ""
+
+    def test_v5_facet_only_correction_needs_same_preview_and_replays_original_version(self):
+        memory_id, _ = self._activate("小时候和姐姐一起读书", place="老院子",
+                                      created_at="2026-08-18T10:00:00+00:00", v5=True)
+        original = self.service.detail(context=self.context, memory_id=memory_id).current_version
+        self.assertTrue(original.content["facets"]["places"])
+        command = OwnerTruthFormalMemoryCorrectionCommand(
+            command_id="revision-v5-clear-one-place",
+            expected_version=original.version_number, expected_content_hash=original.content_hash,
+            expected_content_schema_version=original.content_schema_version,
+            content_schema_version=OWNER_TRUTH_SCHEMA_VERSION_V5,
+            corrected_content={"event": original.content["event"], "changedFacetKeys": ["places"],
+                               "facets": {"places": []}},
+            second_confirmation=True,
+        )
+        preview = self.service.preview(context=self.context, memory_id=memory_id, command=command)
+        self.assertEqual(preview["after"]["facets"]["places"], [])
+        self.assertEqual(preview["after"]["event"], original.content["event"])
+        confirmed = replace(command, expected_change_set_id=preview["expectedChangeSetId"],
+                            expected_proposal_hash=preview["expectedProposalHash"],
+                            expected_memory_revision=preview["expectedMemoryRevision"])
+        for stale in (command, replace(confirmed, expected_memory_revision=confirmed.expected_memory_revision + 1)):
+            with self.assertRaises(OwnerTruthFormalMemoryConflict):
+                self.service.correct(context=self.context, memory_id=memory_id, command=stale)
+        result = self.service.correct(context=self.context, memory_id=memory_id, command=confirmed)
+        replay = self.service.correct(context=self.context, memory_id=memory_id, command=confirmed)
+        self.assertEqual(replay.receipt_id, result.receipt_id)
+        current = self.service.detail(context=self.context, memory_id=memory_id).current_version
+        self.assertEqual(current.version_number, 2)
+        self.assertEqual(current.content_hash, preview["resultHash"])
+        self.assertEqual(current.content, preview["after"])
 
     def test_list_supports_query_kind_facet_and_cursor(self) -> None:
         first_id, _ = self._activate(

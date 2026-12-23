@@ -589,7 +589,10 @@ from app.services.formal_memory_conversation_snapshot import (
     FormalMemoryConversationSnapshotService,
     bind_provider_role_text,
 )
+from app.domain.owner_truth.echo_exclusions import owner_instruction
 from app.services.owner_truth_echo_conversation_context import (
+    answer_evidence,
+    invalid_evidence,
     OwnerTruthEchoConversationContextError,
     OwnerTruthEchoConversationContextService,
     resolve_owner_truth_retrieval_query,
@@ -5191,6 +5194,7 @@ def _owner_truth_candidate_decision_response(result: Any) -> Dict[str, Any]:
         },
         "memoryActivation": {
             "status": activation.outcome,
+            **({"changeSetOperation": activation.change_set_operation} if activation.change_set_operation else {}),
             "memoryId": activation.memory_id,
             "memoryVersionId": activation.memory_version_id,
             "memoryVersion": activation.memory_version,
@@ -5496,9 +5500,11 @@ def _owner_truth_live_delivery_status_response(
     *,
     vault_id: str,
     snapshot: Any,
+    recovery: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     return {
         "schemaVersion": "owner-truth-live-delivery-status-v1",
+        **({"recovery": recovery} if recovery is not None else {}),
         "vaultId": vault_id,
         "productSessionId": snapshot.product_session_id,
         "session": {
@@ -8540,13 +8546,19 @@ def get_owner_truth_text_source_capture_state(
 def owner_truth_candidate_inbox(
     request: Request,
     vault_id: str,
+    sourceId: UUID | None = None,
+    after: UUID | None = None,
+    limit: int | None = Query(None, ge=1, le=100),
 ) -> Dict[str, Any]:
     """Default-off Owner Candidate Inbox for QA or a server-owned pilot."""
 
     try:
         context = _owner_truth_direct_candidate_review_context(request, vault_id=vault_id)
         service = OwnerTruthCandidateReviewService(store)
-        items = service.list_pending(context=context)
+        items = service.list_pending(
+            context=context, source_id=str(sourceId) if sourceId else None,
+            after=str(after) if after else None, limit=limit + 1 if limit else None,
+        )
         memory_revision = service.memory_revision(context=context)
     except OwnerTruthContractError as error:
         raise _owner_truth_candidate_review_http_error(error) from error
@@ -8554,8 +8566,9 @@ def owner_truth_candidate_inbox(
         "schemaVersion": "owner-truth-candidate-inbox-v1",
         "vaultId": context.vault_id,
         "memoryRevision": memory_revision,
+        **({"nextAfter": items[limit - 1].candidate_id if len(items) > limit else None} if limit else {}),
         "candidates": [
-            _owner_truth_candidate_inbox_item_response(item) for item in items
+            _owner_truth_candidate_inbox_item_response(item) for item in items[:limit]
         ],
     }
 
@@ -8790,6 +8803,9 @@ def get_owner_truth_source_record(
 
 _OWNER_TRUTH_FORMAL_MEMORY_REVISION_FIELDS = frozenset(
     {
+        "expectedChangeSetId",
+        "expectedProposalHash",
+        "expectedMemoryRevision",
         "commandId",
         "expectedVersion",
         "expectedContentHash",
@@ -8800,6 +8816,40 @@ _OWNER_TRUTH_FORMAL_MEMORY_REVISION_FIELDS = frozenset(
         "reasonCode",
     }
 )
+
+
+def _formal_revision_command(payload: Dict[str, Any], *, preview: bool = False):
+    if set(payload).difference(_OWNER_TRUTH_FORMAL_MEMORY_REVISION_FIELDS):
+        raise OwnerTruthFormalMemoryError("formal memory revision contains unsupported fields")
+    return OwnerTruthFormalMemoryCorrectionCommand(
+        command_id=payload.get("commandId"),
+        expected_version=payload.get("expectedVersion"),
+        expected_content_hash=payload.get("expectedContentHash"),
+        expected_content_schema_version=payload.get("expectedContentSchemaVersion"),
+        content_schema_version=payload.get("contentSchemaVersion"),
+        corrected_content=payload.get("correctedContent"),
+        second_confirmation=True if preview else payload.get("secondConfirmation"),
+        reason_code=payload.get("reasonCode") or "ownerConfirmedFormalMemoryCorrection",
+        expected_change_set_id=payload.get("expectedChangeSetId"),
+        expected_proposal_hash=payload.get("expectedProposalHash"),
+        expected_memory_revision=payload.get("expectedMemoryRevision"),
+    )
+
+
+@app.post("/v2/vaults/{vault_id}/memories/{memory_id}/revisions/preview", include_in_schema=False)
+def preview_owner_truth_formal_memory(request: Request, vault_id: str, memory_id: str, payload: Dict[str, Any]):
+    try:
+        context = _owner_truth_formal_memory_context(request, vault_id=vault_id)
+        result = OwnerTruthFormalMemoryService(store).preview(
+            context=context, memory_id=memory_id, command=_formal_revision_command(payload, preview=True),
+        )
+    except OwnerTruthCandidateReviewConflict as error:
+        raise _owner_truth_formal_memory_http_error(OwnerTruthFormalMemoryConflict("stale revision")) from error
+    except OwnerTruthFormalMemoryError as error:
+        raise _owner_truth_formal_memory_http_error(error) from error
+    except (TypeError, ValueError) as error:
+        raise _owner_truth_formal_memory_http_error(OwnerTruthFormalMemoryError("invalid revision")) from error
+    return JSONResponse(content={"vaultId": context.vault_id, **result}, headers={"Cache-Control": "no-store"})
 
 
 @app.post(
@@ -8815,24 +8865,14 @@ def revise_owner_truth_formal_memory(
     """Create an immutable successor only after an explicit second confirmation."""
 
     try:
-        unsupported = sorted(set(payload).difference(_OWNER_TRUTH_FORMAL_MEMORY_REVISION_FIELDS))
-        if unsupported:
-            raise OwnerTruthFormalMemoryError("formal memory revision contains unsupported fields")
         context = _owner_truth_formal_memory_context(request, vault_id=vault_id)
         result = OwnerTruthFormalMemoryService(store).correct(
             context=context,
             memory_id=memory_id,
-            command=OwnerTruthFormalMemoryCorrectionCommand(
-                command_id=payload.get("commandId"),
-                expected_version=payload.get("expectedVersion"),
-                expected_content_hash=payload.get("expectedContentHash"),
-                expected_content_schema_version=payload.get("expectedContentSchemaVersion"),
-                content_schema_version=payload.get("contentSchemaVersion"),
-                corrected_content=payload.get("correctedContent"),
-                second_confirmation=payload.get("secondConfirmation"),
-                reason_code=payload.get("reasonCode") or "ownerConfirmedFormalMemoryCorrection",
-            ),
+            command=_formal_revision_command(payload),
         )
+    except OwnerTruthCandidateReviewConflict as error:
+        raise _owner_truth_formal_memory_http_error(OwnerTruthFormalMemoryConflict("stale revision")) from error
     except OwnerTruthFormalMemoryError as error:
         raise _owner_truth_formal_memory_http_error(error) from error
     except (TypeError, ValueError) as error:
@@ -10933,6 +10973,21 @@ def confirm_owner_truth_live_theme(request: Request,vault_id: str,topic_id: str,
         context,command=_live_theme_group_command(request,vault_id,topic_id,payload,confirmation=True)
         result=OwnerTruthMemoryChangeSetGroupReviewService(store).confirm(command=command,context=context)
     except LiveThemeConflict as error:
+        if str(error) == "themeVersionChanged":
+            # A stale topic cannot be committed. Check for an earlier commit of
+            # this command before releasing the exact local reservation.
+            context = _owner_truth_direct_candidate_review_context(request, vault_id=vault_id)
+            try:
+                existing = OwnerTruthMemoryChangeSetGroupReviewService(store).lookup_result(
+                    command_id=payload.get("commandId"), context=context,
+                )
+            except OwnerTruthContractError as lookup_error:
+                raise _owner_truth_candidate_review_http_error(lookup_error) from lookup_error
+            if existing is None:
+                raise HTTPException(status_code=409, detail={
+                    "code": "themeVersionChanged", "writeOutcome": "notApplied",
+                    "commandId": payload.get("commandId"),
+                }) from None
         raise HTTPException(status_code=409,detail=str(error)) from None
     except OwnerTruthContractError as error:
         raise _owner_truth_candidate_review_http_error(error) from error
@@ -11193,6 +11248,18 @@ def read_owner_truth_live_delivery_status(
             limit=limit,
             context=context,
         )
+        recovery = None
+        factory = getattr(store, "owner_truth_live_recovery_repository", None)
+        # Previously enrolled sessions can still reconcile receipts after enrollment closes.
+        if callable(factory):
+            repository = factory()
+            if repository.contains(session_id=snapshot.session_id):
+                recovery = repository.read(
+                    session_id=snapshot.session_id, context=context,
+                    authority_epoch=snapshot.authority_epoch,
+                )
+    except LiveRecoveryConflict as error:
+        raise HTTPException(status_code=409, detail={"code": str(error)}) from error
     except OwnerTruthContractError as error:
         raise _owner_truth_interview_session_state_http_error(error) from error
     return JSONResponse(
@@ -11200,6 +11267,7 @@ def read_owner_truth_live_delivery_status(
         content=_owner_truth_live_delivery_status_response(
             vault_id=context.vault_id,
             snapshot=snapshot,
+            recovery=recovery,
         ),
         headers={"Cache-Control": "no-store"},
     )
@@ -11353,11 +11421,7 @@ def start_owner_truth_interview_session(
             recovery_requested != LIVE_RECOVERY_PROTOCOL or entry_mode != "live"
         ):
             raise HTTPException(status_code=400, detail={"code": "liveRecoveryProtocolInvalid"})
-        if recovery_requested and (
-            not settings.owner_truth_live_recovery_enabled
-            or not settings.owner_truth_live_long_memory_pipeline_enabled
-            or not hasattr(store, "owner_truth_live_recovery_repository")
-        ):
+        if recovery_requested and (not _live_recovery_enabled() or not _async_effect_schema_ready()):
             raise HTTPException(status_code=503, detail={"code": "liveRecoveryUnavailable"})
         command = StartInterviewSessionCommand(
             command_id=str(payload.get("commandId") or ""),
@@ -11481,7 +11545,7 @@ def append_owner_truth_interview_narrative(
     """Append one private owner/assistant turn to a natural-input session."""
 
     is_recovery = request.url.path.endswith('/recovery/messages')
-    if is_recovery and (not settings.owner_truth_live_recovery_enabled
+    if is_recovery and (not _live_recovery_enabled()
         or payload.get('protocol') != LIVE_RECOVERY_PROTOCOL or type(payload.get('generation')) is not int):
         raise HTTPException(status_code=409,detail={'code':'liveRecoveryUnavailable'})
     try:
@@ -11575,17 +11639,18 @@ def append_owner_truth_interview_narrative(
             else:
                 result = OwnerTruthConversationService(conversation).append_message(command=command,context=context)
             uses_recovery = False
-            if settings.owner_truth_live_recovery_enabled and hasattr(store, "owner_truth_live_recovery_repository"):
+            if capture_mode == "live" and callable(getattr(store, "owner_truth_live_recovery_repository", None)):
                 recovery = store.owner_truth_live_recovery_repository()
                 if recovery.contains(session_id=command.session_id):
                     uses_recovery = True
-                    if capture_mode != "live":
-                        raise LiveRecoveryConflict("liveCaptureModeRequired")
+                    if not _live_recovery_enabled():
+                        raise LiveRecoveryConflict("liveRecoveryUnavailable")
                     recovery.apply(session_id=command.session_id, context=context,
-                        authority_epoch=int(result.authority_epoch), generation=1, action="receipt",
+                        authority_epoch=int(result.authority_epoch), generation=payload['generation'] if is_recovery else 1, action="receipt",
                         payload={"sequence":command.client_sequence_number,
                                  "messageId":command.message_id,"commandId":command.command_id,
                                  "contentHash":hashlib.sha256(narrative_text.encode("utf-8")).hexdigest(),
+                                 "ownerText":narrative_text if is_owner_turn else None,
                                  "role":role})
             if (
                 capture_mode == "live"
@@ -17623,15 +17688,27 @@ def get_profile(request: Request, user_id: str) -> Dict[str, Any]:
     return {"userId": user_id, "profile": profile}
 
 
+def _live_recovery_enabled() -> bool:
+    return (
+        settings.owner_truth_live_recovery_enabled
+        and settings.owner_truth_live_long_memory_pipeline_enabled
+        and callable(getattr(store, "owner_truth_live_recovery_repository", None))
+        and callable(getattr(store, "owner_truth_live_long_memory_repository", None))
+    )
+
+
 @app.get("/config/runtime")
 def runtime_config() -> Dict[str, Any]:
     inventory = _refresh_runtime_capability_controls()
-    return RuntimeConfigService(
+    ready = _async_effect_schema_ready()
+    config = RuntimeConfigService(
         settings,
         provider_inventory=inventory,
         capability_control_registry=RUNTIME_CAPABILITY_CONTROL_REGISTRY,
-        async_effect_schema_ready=_async_effect_schema_ready(),
+        async_effect_schema_ready=ready,
     ).public_config()
+    config["liveRecoveryProtocols"] = [LIVE_RECOVERY_PROTOCOL] if ready and _live_recovery_enabled() else []
+    return config
 
 
 def _build_authorized_echo_context(
@@ -18123,6 +18200,7 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+    instruction = owner_instruction(query)[0] if text_conversation_context is not None else None
     retrieval_query = query
     if text_conversation_context is not None:
         retrieval_query = resolve_owner_truth_retrieval_query(
@@ -18195,8 +18273,12 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
         if dialogue_enabled else {}
     )
 
+    evidence = ()
+    if text_conversation_context is not None and not instruction and provider_effects_allowed:
+        evidence = answer_evidence(store, owner_subject_id,
+            (packet.get("generationContext") or {}).get("sourceRefs") or [], owner_truth_materialization)
     public_information = PublicSearchResult("notRequested")
-    if (provider_effects_allowed and (not owner_truth_retrieval_fallback or dialogue_enabled)
+    if (not instruction and provider_effects_allowed and (not owner_truth_retrieval_fallback or dialogue_enabled)
             and not requires_authorized_memory and settings.echo_public_search_enabled):
         # Authorized route only; never pass memory or recent turns into search.
         search_started_at = time.monotonic()
@@ -18215,7 +18297,16 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
                 public_information.queried_at, len(public_information.sources), public_information.request_id,
             )
 
-    if (provider_effects_allowed and owner_truth_retrieval_fallback
+    if instruction and provider_effects_allowed:
+        provider = "owner-conversation-policy"
+        answer_text = {
+            "stop": "好，我们先不聊这个。",
+            "exclude": "这段不再用于后续回响，不会删除已有记忆。",
+            "previous": "我会跳过刚才那句，不会删除已有记忆。",
+            "correct": "我们按这次的更正继续，已有记忆需要你另行确认修改。",
+            "clarify": "你指的是哪段内容？删除已有记忆需要你确认。",
+        }[instruction]
+    elif (provider_effects_allowed and owner_truth_retrieval_fallback
             and (not dialogue_enabled or requires_authorized_memory)):
         answer_text = "记忆检索服务暂时无法检索已确认的正式记忆，请稍后重试。"
         provider = "owner-truth-grounding-policy"
@@ -18346,6 +18437,10 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
         answer_text = answer_text[len(DeepSeekEchoAnswerProxy.memory_gap_marker) :].strip()
     generation = packet.get("generationContext") or {}
     raw_source_refs = generation.get("sourceRefs") or []
+    if instruction:
+        raw_source_refs = []
+        owner_truth_materialization = None
+        owner_truth_retrieval_fallback = False
     citations = []
     for item in raw_source_refs:
         if not isinstance(item, dict) or not str(item.get("refId") or "").strip():
@@ -18440,6 +18535,15 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
 
     conversation_context_summary = None
     if text_conversation_context is not None:
+        if not instruction and provider_effects_allowed:
+            # A reply can indirectly depend on an earlier answer, even on a retrieval miss.
+            inherited = [ref for t in text_conversation_context.turns for ref in t.evidence]
+            evidence = tuple({json.dumps(ref, sort_keys=True): ref for ref in (*evidence, *inherited)}.values())
+            # The citation writer already fenced the freshly materialized projection.
+            check = [ref for ref in evidence if ref.get("source") == "archive"
+                     or (ref in inherited and ref.get("source") == "projection")]
+            if check and invalid_evidence(store, text_session_context, check):
+                raise HTTPException(status_code=409, detail={"code":"echoEvidenceChanged"})
         if provider_effects_allowed and provider != "service-fallback" and answer_text:
             try:
                 recorded_context = OwnerTruthEchoConversationContextService(
@@ -18450,6 +18554,7 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
                     request_id=client_turn_id or ("echo-" + secrets.token_hex(16)),
                     user_text=query,
                     assistant_text=answer_text,
+                    evidence=evidence,
                 )
                 conversation_context_summary = recorded_context.public_summary(
                     source="server"

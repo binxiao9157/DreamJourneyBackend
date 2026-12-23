@@ -6,6 +6,7 @@ from app.domain.owner_truth.memory_projection import (
     OWNER_TRUTH_MEMORY_PROJECTION_SCHEMA_VERSION,
     OWNER_TRUTH_MEMORY_PROJECTION_SOURCE,
 )
+from app.domain.owner_truth.person_memory_model import PERSON_MEMORY_MODEL_ALGORITHM_VERSION
 from app.domain.owner_truth.projection_rights import implicit_projection_rights_snapshot
 from app.domain.owner_truth.source_commands import OwnerTruthCommandContext
 from app.services.owner_truth_memory_projection import (
@@ -52,7 +53,8 @@ class EchoContextProjectionTests(unittest.TestCase):
             read = self.service.read_for_citation_check if fence else self.service.read_for_selection
             self.assertEqual(read(context=self.context)["state"], "ready")
             sql, args = self.cursor.execute.call_args.args
-            self.assertEqual(args, ("vault", 1))
+            self.assertEqual(args, ("vault", 1, PERSON_MEMORY_MODEL_ALGORITHM_VERSION))
+            self.assertIn("payload->>'algorithmVersion' = %s", sql)
             self.assertEqual("semanticConsolidation" in sql, not fence)
             self.assertIn("jsonb_to_record(payload)", sql)
             self.assertIn('"memoryCount" jsonb', sql)
@@ -141,7 +143,8 @@ class EchoContextProjectionTests(unittest.TestCase):
             self.assertEqual(projection["state"], "ready")
             self.assertEqual(projection["personMemoryModel"], self.model["payload"])
             sql, args = self.cursor.execute.call_args.args
-            self.assertEqual(args, ("vault", 1))
+            self.assertEqual(args, ("vault", 1, PERSON_MEMORY_MODEL_ALGORITHM_VERSION))
+            self.assertIn("payload->>'algorithmVersion' = %s", sql)
             self.assertIn("FOR SHARE", sql)
             self.assertIn("is_current = TRUE", sql)
             self.assertEqual("jsonb_build_object" in sql, reduced)

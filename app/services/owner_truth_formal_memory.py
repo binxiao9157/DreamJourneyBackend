@@ -39,14 +39,14 @@ from app.domain.owner_truth.memory_correction import (
     OwnerTruthMemoryCorrectionActivationResult,
     OwnerTruthMemoryCorrectionError,
 )
+from app.domain.owner_truth.memory_changeset import OwnerTruthCurrentFormalMemory, build_memory_changeset_proposal
 from app.domain.owner_truth.ontology import (
     OWNER_TRUTH_FACET_NAMES,
-    validate_memory_payload,
+    OWNER_TRUTH_SCHEMA_VERSION_V5,
 )
 from app.domain.owner_truth.source_commands import (
     CreateTextSourceCommand,
     OwnerTruthCommandContext,
-    OwnerTruthSourceCommandResult,
 )
 from app.services.owner_truth_candidate_review import (
     InMemoryOwnerTruthCandidateReviewRepository,
@@ -259,6 +259,9 @@ class OwnerTruthFormalMemoryCorrectionCommand:
     corrected_content: Mapping[str, Any]
     second_confirmation: bool
     reason_code: str = "ownerConfirmedFormalMemoryCorrection"
+    expected_change_set_id: str | None = None
+    expected_proposal_hash: str | None = None
+    expected_memory_revision: int | None = None
 
     def __post_init__(self) -> None:
         command_id = _nonblank(self.command_id, field="commandId")
@@ -481,6 +484,7 @@ class InMemoryOwnerTruthFormalMemoryRepository:
         command: OwnerTruthFormalMemoryCorrectionCommand,
         review_command: OwnerTruthCandidateReviewCommand,
     ) -> OwnerTruthFormalMemoryCorrectionTarget | OwnerTruthFormalMemoryCorrectionResult:
+        detail = self.read_detail(context=context, memory_id=memory_id)
         snapshot = self._review.snapshot()
         receipt = snapshot["receipts"].get(review_command.command_id_hash)
         if receipt is not None:
@@ -499,7 +503,6 @@ class InMemoryOwnerTruthFormalMemoryRepository:
                 receipt_id=str(receipt["id"]),
                 correction_link_id=str(uuid5(_CORRECTION_LINK_NAMESPACE, f"{context.vault_id}:{receipt['id']}")),
             )
-        detail = self.read_detail(context=context, memory_id=memory_id)
         current = detail.current_version
         return OwnerTruthFormalMemoryCorrectionTarget(
             memory_id=detail.memory_id,
@@ -512,7 +515,7 @@ class InMemoryOwnerTruthFormalMemoryRepository:
             version_number=current.version_number,
             content_schema_version=current.content_schema_version,
             content_hash=current.content_hash,
-            payload={"content": deepcopy(dict(current.content))},
+            payload={"content": deepcopy(dict(current.content)), "evidenceRefs": list(current.evidence_refs)},
         )
 
     def ensure_correction_candidate(
@@ -648,6 +651,7 @@ class PostgresOwnerTruthFormalMemoryRepository:
     ) -> OwnerTruthFormalMemoryCorrectionTarget | OwnerTruthFormalMemoryCorrectionResult:
         _assert_owner_context(context)
         with self._cursor() as cursor:
+            self._assert_active_vault(cursor, context=context)
             cursor.execute(
                 "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0)) AS locked",
                 (f"owner-truth-formal-memory-correction:{context.vault_id}:{review_command.command_id_hash}",),
@@ -662,10 +666,13 @@ class PostgresOwnerTruthFormalMemoryRepository:
                 LEFT JOIN owner_truth.memory_versions AS version
                   ON version.vault_id = receipt.vault_id
                  AND version.decision_receipt_id = receipt.id
+                JOIN owner_truth.memories AS m
+                  ON m.vault_id = receipt.vault_id AND m.id = version.memory_id
                 WHERE receipt.vault_id = %s AND receipt.command_id_hash = %s
+                  AND m.owner_subject_id = %s AND m.id = %s AND m.status = 'active'
                 FOR UPDATE OF receipt
                 """,
-                (context.vault_id, review_command.command_id_hash),
+                (context.vault_id, review_command.command_id_hash, context.owner_subject_id, memory_id),
             )
             existing = cursor.fetchone()
             if existing is not None:
@@ -687,7 +694,6 @@ class PostgresOwnerTruthFormalMemoryRepository:
                     receipt_id=str(existing["id"]),
                     correction_link_id=str(uuid5(_CORRECTION_LINK_NAMESPACE, f"{context.vault_id}:{existing['id']}")),
                 )
-            self._assert_active_vault(cursor, context=context)
             cursor.execute(
                 """
                 SELECT memory.memory_kind, memory.perspective_type,
@@ -876,6 +882,73 @@ class OwnerTruthFormalMemoryService:
                 context=context, memory_id=_uuid(memory_id, field="memoryId")
             )
 
+    @staticmethod
+    def _review_command(context, memory_id, command):
+        candidate_id = str(uuid5(_CANDIDATE_NAMESPACE, f"{context.vault_id}:{memory_id}:{command.payload_hash}"))
+        # V2 has a checked editor preview, but no persisted V5 proposal for the receipt FK.
+        bind_proposal = command.content_schema_version == OWNER_TRUTH_SCHEMA_VERSION_V5
+        return OwnerTruthCandidateReviewCommand(
+            command_id=f"formalMemoryCorrection:{command.command_id}",
+            candidate_id=candidate_id,
+            expected_candidate_version=1,
+            action=CandidateReviewAction.CORRECT,
+            corrected_value=command.corrected_content,
+            corrected_value_schema_version=command.content_schema_version,
+            reason_code=command.reason_code,
+            expected_change_set_id=command.expected_change_set_id if bind_proposal else None,
+            expected_proposal_hash=command.expected_proposal_hash if bind_proposal else None,
+            expected_memory_revision=command.expected_memory_revision if bind_proposal else None,
+        )
+
+    def _preview(self, *, context, command, target, review_command, repository):
+        self._assert_expected_target(command=command, target=target)
+        source_id = str(uuid5(_SOURCE_NAMESPACE, f"{context.vault_id}:{target.memory_id}:{command.payload_hash}"))
+        candidate = self._correction_candidate(
+            context=context, target=target, command=command, candidate_id=review_command.candidate_id,
+            source_id=source_id,
+        )
+        after = review_command.write_record(candidate=candidate, context=context).corrected_value
+        if not after or after == candidate.content:
+            raise OwnerTruthFormalMemoryError("correction contains no changes")
+        current = OwnerTruthCurrentFormalMemory(
+            memory_id=target.memory_id, memory_version_id=target.version_id,
+            vault_id=context.vault_id, owner_subject_id=context.owner_subject_id,
+            version_number=target.version_number, memory_kind=candidate.memory_kind,
+            content_schema_version=target.content_schema_version, content=candidate.content,
+            evidence_refs=tuple(target.payload.get("evidenceRefs") or ()),
+        )
+        proposal = build_memory_changeset_proposal(
+            candidate=candidate, current_memories=(current,),
+            base_memory_revision=repository.memory_revision(context=context),
+            resolved_content=after, resolved_content_schema_version=command.content_schema_version,
+        )
+        return candidate, {
+            "memoryId": target.memory_id, "expectedVersion": target.version_number,
+            "expectedContentHash": target.content_hash, "commandId": command.command_id,
+            "before": candidate.content, "after": after, "resultHash": _digest(after),
+            "expectedChangeSetId": proposal.change_set.change_set_id,
+            "expectedProposalHash": proposal.proposal_hash,
+            "expectedMemoryRevision": proposal.change_set.base_memory_revision,
+        }
+
+    def preview(self, *, context, memory_id, command):
+        _assert_owner_context(context)
+        memory_id = _uuid(memory_id, field="memoryId")
+        with self._uow(correlation_id=f"formal-memory-preview:{memory_id}", command_id="formalMemoryPreview"):
+            detail = self._store.owner_truth_formal_memory_repository().read_detail(context=context, memory_id=memory_id)
+            current = detail.current_version
+            target = OwnerTruthFormalMemoryCorrectionTarget(
+                memory_id=memory_id, memory_kind=detail.memory_kind, perspective_type=detail.perspective_type,
+                epistemic_status=detail.epistemic_status, sensitivity=detail.sensitivity, authority_epoch=0,
+                version_id=current.version_id, version_number=current.version_number,
+                content_schema_version=current.content_schema_version, content_hash=current.content_hash,
+                payload={"content": current.content, "evidenceRefs": current.evidence_refs},
+            )
+            _, preview = self._preview(context=context, command=command, target=target,
+                                       review_command=self._review_command(context, memory_id, command),
+                                       repository=self._store.owner_truth_candidate_review_repository())
+            return preview
+
     def correct(
         self,
         *,
@@ -885,96 +958,87 @@ class OwnerTruthFormalMemoryService:
     ) -> OwnerTruthFormalMemoryCorrectionResult:
         _assert_owner_context(context)
         normalized_memory_id = _uuid(memory_id, field="memoryId")
-        candidate_id = str(uuid5(_CANDIDATE_NAMESPACE, f"{context.vault_id}:{normalized_memory_id}:{command.payload_hash}"))
-        review_command = OwnerTruthCandidateReviewCommand(
-            command_id=f"formalMemoryCorrection:{command.command_id}",
-            candidate_id=candidate_id,
-            expected_candidate_version=1,
-            action=CandidateReviewAction.CORRECT,
-            corrected_value=command.corrected_content,
-            corrected_value_schema_version=command.content_schema_version,
-            reason_code=command.reason_code,
-        )
+        review_command = self._review_command(context, normalized_memory_id, command)
         with self._uow(
             correlation_id=f"formal-memory-correction:{context.vault_id}:{review_command.command_id_hash}",
             command_id=review_command.command_id_hash,
         ):
             repository = self._store.owner_truth_formal_memory_repository()
-            prepared = repository.prepare_correction(
-                context=context,
-                memory_id=normalized_memory_id,
-                command=command,
-                review_command=review_command,
-            )
-            if isinstance(prepared, OwnerTruthFormalMemoryCorrectionResult):
-                return prepared
-            self._assert_expected_target(command=command, target=prepared)
-            validation = validate_memory_payload(
-                kind=MemoryKind(prepared.memory_kind),
-                payload=command.corrected_content,
-                schema_version=command.content_schema_version,
-            )
-            if not validation.accepted:
-                raise OwnerTruthFormalMemoryError(f"correctedContent is not admitted: {validation.code}")
-            source_id = str(uuid5(_SOURCE_NAMESPACE, f"{context.vault_id}:{normalized_memory_id}:{command.payload_hash}"))
-            source = OwnerTruthSourceCommandService(self._store).create_text_source(
-                command=CreateTextSourceCommand(
-                    command_id=f"formal-memory-correction-source:{command.command_id}",
-                    source_id=source_id,
-                    expected_version=0,
-                    text=_canonical_json(command.corrected_content),
-                    metadata={
-                        "origin": "formalMemoryEditor",
-                        "memoryId": normalized_memory_id,
-                        "expectedVersionId": prepared.version_id,
-                        "expectedVersion": prepared.version_number,
-                        "commandPayloadHash": command.payload_hash,
-                        "schemaVersion": FORMAL_MEMORY_CORRECTION_SCHEMA_VERSION,
-                    },
-                    expected_authority_epoch=prepared.authority_epoch,
-                ),
-                context=context,
-            )
-            candidate = self._correction_candidate(
-                context=context,
-                target=prepared,
-                command=command,
-                candidate_id=candidate_id,
-                source=source,
-            )
-            repository.ensure_correction_candidate(
-                context=context,
-                target=prepared,
-                command=command,
-                candidate=candidate,
-            )
             review_repository = self._store.owner_truth_candidate_review_repository()
-            review = review_repository.decide(
-                command=review_command,
-                context=context,
-                allow_correction=True,
-            )
-            correction_link_id = str(uuid5(_CORRECTION_LINK_NAMESPACE, f"{context.vault_id}:{review.receipt_id}"))
-            activation = review_repository.activate_correction_memory_version(
-                receipt_id=review.receipt_id,
-                correction_request_id=correction_link_id,
-                memory_id=normalized_memory_id,
-                expected_memory_version_id=prepared.version_id,
-                reason_code_hash=sha256(command.reason_code.encode("utf-8")).hexdigest(),
-                context=context,
-            )
-            effect = self._projection_effect(context=context, activation=activation)
-            return OwnerTruthFormalMemoryCorrectionResult(
-                outcome="created" if review.outcome == "created" else "deduplicated",
-                memory_id=activation.memory_id,
-                superseded_version_id=activation.superseded_memory_version_id,
-                replacement_version_id=activation.replacement_memory_version_id,
-                replacement_version=activation.replacement_memory_version,
-                content_hash=activation.content_hash,
-                receipt_id=activation.receipt_id,
-                correction_link_id=correction_link_id,
-                projection_effect=effect,
-            )
+            transaction = getattr(review_repository, "transaction", None)
+            with transaction() if callable(transaction) else nullcontext():
+                return self._commit(context, command, normalized_memory_id, review_command, repository, review_repository)
+
+    def _commit(self, context, command, normalized_memory_id, review_command, repository, review_repository):
+        prepared = repository.prepare_correction(
+            context=context,
+            memory_id=normalized_memory_id,
+            command=command,
+            review_command=review_command,
+        )
+        if isinstance(prepared, OwnerTruthFormalMemoryCorrectionResult):
+            return prepared
+        candidate, preview = self._preview(
+            context=context, command=command, target=prepared, review_command=review_command,
+            repository=review_repository,
+        )
+        if command.content_schema_version == OWNER_TRUTH_SCHEMA_VERSION_V5 or command.expected_proposal_hash:
+            if (command.expected_change_set_id != preview["expectedChangeSetId"]
+                    or command.expected_proposal_hash != preview["expectedProposalHash"]
+                    or command.expected_memory_revision != preview["expectedMemoryRevision"]):
+                raise OwnerTruthFormalMemoryConflict("correction preview has changed")
+        source = OwnerTruthSourceCommandService(self._store).create_text_source(
+            command=CreateTextSourceCommand(
+                command_id=f"formal-memory-correction-source:{command.command_id}",
+                source_id=candidate.source_id,
+                expected_version=0,
+                text=_canonical_json(preview["after"]),
+                metadata={
+                    "origin": "formalMemoryEditor",
+                    "memoryId": normalized_memory_id,
+                    "expectedVersionId": prepared.version_id,
+                    "expectedVersion": prepared.version_number,
+                    "commandPayloadHash": command.payload_hash,
+                    "schemaVersion": FORMAL_MEMORY_CORRECTION_SCHEMA_VERSION,
+                },
+                expected_authority_epoch=prepared.authority_epoch,
+            ),
+            context=context,
+        )
+        if source.source_id != candidate.source_id or source.source_version != 1 or source.authority_epoch != prepared.authority_epoch:
+            raise OwnerTruthFormalMemoryConflict("correction source changed")
+        repository.ensure_correction_candidate(
+            context=context,
+            target=prepared,
+            command=command,
+            candidate=candidate,
+        )
+        review = review_repository.decide(
+            command=review_command,
+            context=context,
+            allow_correction=True,
+        )
+        correction_link_id = str(uuid5(_CORRECTION_LINK_NAMESPACE, f"{context.vault_id}:{review.receipt_id}"))
+        activation = review_repository.activate_correction_memory_version(
+            receipt_id=review.receipt_id,
+            correction_request_id=correction_link_id,
+            memory_id=normalized_memory_id,
+            expected_memory_version_id=prepared.version_id,
+            reason_code_hash=sha256(command.reason_code.encode("utf-8")).hexdigest(),
+            context=context,
+        )
+        effect = self._projection_effect(context=context, activation=activation)
+        return OwnerTruthFormalMemoryCorrectionResult(
+            outcome="created" if review.outcome == "created" else "deduplicated",
+            memory_id=activation.memory_id,
+            superseded_version_id=activation.superseded_memory_version_id,
+            replacement_version_id=activation.replacement_memory_version_id,
+            replacement_version=activation.replacement_memory_version,
+            content_hash=activation.content_hash,
+            receipt_id=activation.receipt_id,
+            correction_link_id=correction_link_id,
+            projection_effect=effect,
+        )
 
     @staticmethod
     def _assert_expected_target(
@@ -984,6 +1048,7 @@ class OwnerTruthFormalMemoryService:
             target.version_number != command.expected_version
             or target.content_hash != command.expected_content_hash
             or target.content_schema_version != command.expected_content_schema_version
+            or command.content_schema_version != target.content_schema_version
         ):
             raise OwnerTruthFormalMemoryConflict("formal memory correction targets a stale current version")
 
@@ -994,9 +1059,9 @@ class OwnerTruthFormalMemoryService:
         target: OwnerTruthFormalMemoryCorrectionTarget,
         command: OwnerTruthFormalMemoryCorrectionCommand,
         candidate_id: str,
-        source: OwnerTruthSourceCommandResult,
+        source_id: str,
     ) -> OwnerTruthCandidateSnapshot:
-        content = deepcopy(dict(command.corrected_content))
+        content = deepcopy(dict(target.payload["content"]))
         payload = {
             "schemaVersion": FORMAL_MEMORY_CORRECTION_SCHEMA_VERSION,
             "candidateKind": target.memory_kind,
@@ -1008,7 +1073,8 @@ class OwnerTruthFormalMemoryService:
             "confidence": 1.0,
             "reviewMode": "correction",
             "correctionOrigin": "formalMemoryEditor",
-            "evidenceRefs": [{"sourceId": source.source_id, "sourceVersion": source.source_version}],
+            "evidenceRefs": [{"sourceId": source_id, "sourceVersion": 1}],
+            "correctionOfMemoryVersionId": target.version_id,
             "correctionTarget": {
                 "memoryId": target.memory_id,
                 "expectedVersionId": target.version_id,
@@ -1021,14 +1087,14 @@ class OwnerTruthFormalMemoryService:
             candidate_id=candidate_id,
             vault_id=context.vault_id,
             owner_subject_id=context.owner_subject_id,
-            source_id=source.source_id,
+            source_id=source_id,
             memory_kind=MemoryKind(target.memory_kind),
             perspective_type=PerspectiveType(target.perspective_type),
             epistemic_status=EpistemicStatus(target.epistemic_status),
             sensitivity=SensitivityLevel(target.sensitivity),
             decision=CandidateDecision.PENDING,
             policy_version=context.policy_version,
-            authority_epoch=source.authority_epoch,
+            authority_epoch=target.authority_epoch,
             row_version=1,
             content_hash=_digest(content),
             content_schema_version=command.content_schema_version,

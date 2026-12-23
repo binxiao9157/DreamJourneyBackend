@@ -1249,6 +1249,22 @@ class PostgresLiveLongMemoryRepository:
             rows = cursor.fetchall()
             if not rows or any(str(row.get("text") or "").strip() == "" for row in rows):
                 raise LiveLongMemoryConflict("planned Live unit transcript is unavailable")
+            turns = [dict(index=int(row["sequence_number"]), role=str(row["role"]),
+                          text=str(row["text"]), captureMode=str(row.get("capture_mode") or "live"))
+                     for row in rows]
+            if values.get("recovery_enabled"):
+                from app.domain.owner_truth.echo_exclusions import filter_turns
+                cursor.execute("""SELECT s.coordinates->'ownerEdits' AS edits,
+                                         s.coordinates->'excludedTurns' AS excluded
+                    FROM owner_truth.live_memory_runs r
+                    JOIN owner_truth.interview_sessions i ON i.product_session_id=r.product_session_id
+                        AND i.vault_id=r.vault_id AND i.owner_subject_id=r.owner_subject_id
+                    JOIN owner_truth.live_recovery_sessions s ON s.session_id=i.id
+                    WHERE r.id=%s AND s.authority_epoch=r.authority_epoch
+                        AND (s.coordinates->>'generation')::integer=r.capture_generation""", (leased["run_id"],))
+                session = cursor.fetchone()
+                if session and session["edits"]:
+                    turns = filter_turns(turns, session["edits"], session["excluded"])
             plan = LiveLongMemoryUnitPlan(
                 run_id=str(leased["run_id"]), ordinal=int(leased["ordinal"]),
                 kind=str(leased["kind"]), generation=int(leased["generation"]),
@@ -1257,15 +1273,7 @@ class PostgresLiveLongMemoryRepository:
             )
             return LiveLongMemoryUnitLease(
                 plan=plan,
-                turns=tuple(
-                    {
-                        "index": int(row["sequence_number"]),
-                        "role": str(row["role"]),
-                        "text": str(row["text"]),
-                        "captureMode": str(row.get("capture_mode") or "live"),
-                    }
-                    for row in rows
-                ),
+                turns=tuple(turns),
                 lease_owner=str(leased["lease_owner"]),
                 lease_generation=int(leased["lease_generation"]),
             )

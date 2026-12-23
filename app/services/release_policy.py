@@ -1244,10 +1244,9 @@ class ReleasePolicyCommandGate:
             and memory_segments[3] == "memories"
             and normalized_method == "GET"
         ) or (
-            len(memory_segments) == 6
+            memory_segments[5:] in (("revisions",), ("revisions", "preview"))
             and memory_segments[:2] == ("v2", "vaults")
             and memory_segments[3] == "memories"
-            and memory_segments[5] == "revisions"
             and normalized_method == "POST"
         ) or (
             normalized_method == "GET"
@@ -1369,10 +1368,9 @@ class ReleasePolicyCommandGate:
             return "GET /v2/vaults/*/memories/*"
         if (
             normalized_method == "POST"
-            and len(memory_segments) == 6
+            and memory_segments[5:] in (("revisions",), ("revisions", "preview"))
             and memory_segments[:2] == ("v2", "vaults")
             and memory_segments[3] == "memories"
-            and memory_segments[5] == "revisions"
         ):
             return "POST /v2/vaults/*/memories/*/revisions"
         if (

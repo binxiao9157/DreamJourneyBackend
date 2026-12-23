@@ -35,7 +35,8 @@ class RecoveryPrivateThemePlanner(RecoveryThemeAssembler):
                 # Retain bounded retry wait and make abandoned private jobs
                 # eligible again without changing their identity or budget.
                 cur.execute('''SELECT u.id,u.run_id,u.ordinal,u.input_hash,i.id AS session_id,
-                        r.vault_id,r.owner_subject_id,r.authority_epoch,r.capture_generation
+                        r.vault_id,r.owner_subject_id,r.authority_epoch,r.capture_generation,
+                        s.coordinates->'excludedTurns' AS excluded
                     FROM owner_truth.live_memory_work_units u
                     JOIN owner_truth.live_memory_runs r ON r.id=u.run_id
                     JOIN owner_truth.interview_sessions i ON i.product_session_id=r.product_session_id
@@ -71,7 +72,8 @@ class RecoveryPrivateThemePlanner(RecoveryThemeAssembler):
                     epoch=int(row['authority_epoch']),generation=int(row['capture_generation']),
                     owner=self.host._worker_id,lease_generation=int(claimed['lease_generation']))
                 cur.execute('SELECT id,memory,state FROM owner_truth.live_memory_atoms WHERE unit_id=%s ORDER BY id',(parent,))
-                atoms=cur.fetchall()
+                atoms=[a for a in cur.fetchall() if not any(
+                    str(i) in (row['excluded'] or {}) for i in a['memory']['sourceTurnIndices'])]
                 indices=sorted({i for a in atoms for i in a['memory']['sourceTurnIndices']})
                 cur.execute('''SELECT id,author,content_payload,client_sequence_number FROM owner_truth.conversation_messages
                     WHERE session_id=%s AND vault_id=%s AND owner_subject_id=%s AND authority_epoch=%s

@@ -12,7 +12,7 @@ import math
 import re
 from typing import Any, Mapping, Optional
 
-from .contracts import MemoryKind
+from .contracts import MemoryKind, OwnerTruthContractError
 
 
 OWNER_TRUTH_SCHEMA_VERSION = "owner-truth-v1"
@@ -878,6 +878,25 @@ def primary_memory_edit_payload(
     return {field: replacement}
 
 
+def merge_owner_facet_edits(source: Mapping[str, Any], changes: Mapping[str, Any]) -> dict[str, Any]:
+    """Only listed categories are edits, including an intentional empty list."""
+    if "changedFacetKeys" not in changes:
+        return dict(changes)
+    keys = changes["changedFacetKeys"]
+    facets = changes.get("facets")
+    if (not isinstance(keys, list) or not keys or not isinstance(facets, Mapping)
+            or not all(isinstance(key, str) and key in OWNER_TRUTH_FACET_NAMES
+                       and isinstance(facets.get(key), list) for key in keys)
+            or len(set(keys)) != len(keys)):
+        raise OwnerTruthContractError("invalid changedFacetKeys")
+    result = dict(source)
+    result.update({k: v for k, v in changes.items() if k not in {
+        "changedFacetKeys", "facets", "provenance", "memorySubjectId", "claimSubjectId",
+    }})
+    result["facets"] = {**(source.get("facets") or {}), **{key: facets[key] for key in keys}}
+    return result
+
+
 def reextract_owner_corrected_memory_payload(
     *,
     kind: MemoryKind,
@@ -899,6 +918,9 @@ def reextract_owner_corrected_memory_payload(
         payload=source_payload,
         schema_version=OWNER_TRUTH_SCHEMA_VERSION_V5,
     )
+    explicit = corrected_payload.get("changedFacetKeys")
+    if "changedFacetKeys" in corrected_payload:
+        corrected_payload = merge_owner_facet_edits(source, corrected_payload)
     primary = _primary_text(kind=kind, payload=corrected_payload)
     if not primary:
         # Preserve the normal validation error for blank or malformed edits.
@@ -907,7 +929,7 @@ def reextract_owner_corrected_memory_payload(
         # A facet-only correction leaves the underlying assertion unchanged.
         return canonicalize_memory_payload(
             kind=kind,
-            payload=corrected_payload,
+            payload={**source, "facets": corrected_payload.get("facets", source.get("facets"))},
             schema_version=OWNER_TRUTH_SCHEMA_VERSION_V5,
         )
 
@@ -978,7 +1000,14 @@ def reextract_owner_corrected_memory_payload(
 
     # The single-item editor may explicitly alter facets. Unchanged copied
     # facets are discarded; otherwise they would look like new owner claims.
-    if "facets" in corrected_payload and corrected_payload.get("facets") != source.get("facets"):
+    if explicit:
+        # Revisit inferred tags after a rewrite; unrelated owner labels survive.
+        for key in OWNER_TRUTH_FACET_NAMES:
+            rebuilt["facets"][key] = corrected_payload["facets"][key] if key in explicit else [
+                entry for entry in source["facets"].get(key, [])
+                if entry.get("evidenceMode") == "ownerStated"
+            ]
+    elif "facets" in corrected_payload and corrected_payload.get("facets") != source.get("facets"):
         rebuilt["facets"] = corrected_payload.get("facets")
 
     return enrich_memory_payload_v5(kind=kind, payload=rebuilt)

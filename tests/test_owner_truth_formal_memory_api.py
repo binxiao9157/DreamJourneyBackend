@@ -260,6 +260,32 @@ class OwnerTruthFormalMemoryAPITests(unittest.TestCase):
             [refreshed.json()["memory"]["currentVersion"]["versionId"]],
         )
 
+    def test_facet_revision_preview_is_read_only_and_bound_to_original_receipt(self) -> None:
+        owner, headers, session = self._login("13800139961")
+        vault = f"vault-{uuid4()}"
+        memory = self._activate(vault_id=vault, owner_id=owner)
+        path = f"/v2/vaults/{vault}/memories/{memory}"
+        def call(suffix="", body=None):
+            return client.request("POST" if body else "GET", path + suffix, json=body,
+                                  headers=self._policy_headers(headers, session_id=session))
+        current = call().json()["memory"]["currentVersion"]
+        body = {"commandId": "formal-preview-001", "expectedVersion": 1,
+                "expectedContentHash": current["contentHash"], "expectedContentSchemaVersion": OWNER_TRUTH_SCHEMA_VERSION_V2,
+                "contentSchemaVersion": OWNER_TRUTH_SCHEMA_VERSION_V2,
+                "correctedContent": {"changedFacetKeys": ["places"], "facets": {"places": []}}}
+        preview = call("/revisions/preview", body)
+        self.assertEqual(preview.status_code, 200, preview.text)
+        self.assertEqual(preview.json()["after"]["facets"]["places"], [])
+        self.assertEqual(preview.json()["after"]["facets"]["people"], current["content"]["facets"]["people"])
+        self.assertEqual(call().json()["memory"]["currentVersion"], current)
+        body["secondConfirmation"] = True
+        written = call("/revisions", body)
+        self.assertEqual(written.status_code, 201, written.text)
+        replay = call("/revisions", body)
+        self.assertEqual(replay.status_code, 200, replay.text)
+        self.assertEqual(replay.json()["revision"]["replacementVersionId"], written.json()["revision"]["replacementVersionId"])
+        self.assertEqual(call().json()["memory"]["currentVersion"]["content"], preview.json()["after"])
+
     def test_unconfirmed_stale_and_cross_owner_requests_do_not_mutate(self) -> None:
         owner_id, headers, session_id = self._login("13800139962")
         other_id, other_headers, other_session_id = self._login("13800139963")

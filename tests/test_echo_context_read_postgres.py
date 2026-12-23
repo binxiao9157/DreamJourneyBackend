@@ -139,6 +139,21 @@ class EchoContextReadPostgresTests(unittest.TestCase):
         self.assertNotEqual(result["state"], "ready")
         self.assertEqual(result["entries"], [])
 
+    def test_prior_algorithm_cannot_supply_a_current_context_until_rebuilt(self):
+        # Build a real immutable checkpoint under the previous version marker.
+        with patch("app.domain.owner_truth.person_memory_model.PERSON_MEMORY_MODEL_ALGORITHM_VERSION",
+                   "evidence-bound-person-model-v2"):
+            self.service.rebuild(context=self.context)
+        for read in (self.service.read_for_selection, self.service.read_for_context,
+                     self.service.read_for_citation_check):
+            stale = read(context=self.context)
+            self.assertNotEqual(stale["state"], "ready")
+            self.assertEqual(stale["entries"], [])
+        self.service.rebuild(context=self.context)
+        with self.uow():
+            self.store.owner_truth_memory_search_document_projection_repository().rebuild(context=self.context)
+        self.assertEqual(self.service.read_for_context(context=self.context)["state"], "ready")
+
     def test_corrupt_persisted_model_fails_closed(self):
         before = self.service.read_for_context(context=self.context)
         with self.assertRaises(psycopg.errors.RaiseException):

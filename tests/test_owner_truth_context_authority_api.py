@@ -180,7 +180,9 @@ class OwnerTruthContextAuthorityAPITests(unittest.TestCase):
         return candidate
 
     @staticmethod
-    def _seed_confirmed_school_memory(owner_id: str) -> OwnerTruthCandidateSnapshot:
+    def _seed_confirmed_school_memory(
+        owner_id: str, statement: str = "我于 2016 年从 A 大学计算机专业毕业。"
+    ) -> OwnerTruthCandidateSnapshot:
         context = OwnerTruthCommandContext(
             vault_id=owner_id,
             owner_subject_id=owner_id,
@@ -200,7 +202,7 @@ class OwnerTruthContextAuthorityAPITests(unittest.TestCase):
         content = enrich_memory_payload_v5(
             kind=MemoryKind.KNOWLEDGE,
             payload={
-                "statement": "我于 2016 年从 A 大学计算机专业毕业。",
+                "statement": statement,
                 "knowledgeType": "education",
                 "domains": ["教育"],
                 "factType": "knowledge",
@@ -396,6 +398,40 @@ class OwnerTruthContextAuthorityAPITests(unittest.TestCase):
         self.assertEqual(answer["citations"], [])
         self.assertEqual(answer["memoryGrounding"]["outcome"], "notApplicable")
         self.assertEqual(answer["memoryGrounding"]["handoff"], "none")
+
+    def test_personal_echo_uses_the_corrected_year_for_generation_and_provider_timeout(self):
+        owner, headers = self._login("13800139751")
+        head = "我于2016年从 A 大学计算机专业毕业。我于2015年搬家。"
+        tail = "。我后来核对了毕业证，实际毕业时间是2018年。"
+        self._seed_confirmed_school_memory(owner, head + "填" * (1288 - len(head + tail)) + tail)
+        self._enable_authenticated_owner_v4(owner)
+        for failure in (None, TimeoutError("synthetic timeout")):
+            payload = dict(self._payload(owner), query="我是哪一年大学毕业的？", productSessionId=str(uuid4()))
+            with patch.object(main_module.DeepSeekEchoAnswerProxy, "request_answer",
+                              return_value="我于2018年大学毕业。", side_effect=failure) as provider:
+                response = client.post("/echo/answers", headers=headers, json=payload)
+            self.assertEqual(response.status_code, 200, response.text)
+            provider.assert_called_once()
+            prompt = provider.call_args.kwargs["generation_context"]
+            self.assertNotIn("2016", prompt)
+            self.assertIn("2018", prompt)
+            self.assertIn("2015", prompt)
+            answer = response.json()["answer"]
+            self.assertNotIn("2016", answer["text"])
+            self.assertIn("2018", answer["text"])
+
+    def test_bachelor_query_never_substitutes_only_masters_evidence(self):
+        owner, headers = self._login("13800139752")
+        self._seed_confirmed_school_memory(owner, "我于2016年从 A 大学计算机专业硕士毕业。")
+        self._enable_authenticated_owner_v4(owner)
+        payload = dict(self._payload(owner), query="我的本科毕业学校是哪里？", productSessionId=str(uuid4()))
+        with patch.object(main_module.DeepSeekEchoAnswerProxy, "request_answer",
+                          return_value="我还不知道本科毕业学校。") as provider:
+            response = client.post("/echo/answers", headers=headers, json=payload)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertFalse(response.json()["answer"]["citations"])
+        if provider.called:
+            self.assertNotIn("硕士", provider.call_args.kwargs["generation_context"])
 
     def test_server_session_followup_resolves_before_formal_memory_retrieval(self) -> None:
         owner_id, headers = self._login("13800139770")

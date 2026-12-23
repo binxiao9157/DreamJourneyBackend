@@ -66,6 +66,59 @@ def _facets(**values: list[str]) -> dict[str, object]:
 
 
 class OwnerTruthPersonMemoryModelTests(unittest.TestCase):
+    def test_typed_fact_scope_is_not_just_subject_and_object(self):
+        def record(text, predicate, label, polarity="positive"):
+            return dict(narrative=text, factType="preference" if predicate=="likes" else "knowledge",
+                        predicate=predicate, object={"label":label}, claimSubjectId="self",
+                        qualifiers={"polarity":polarity})
+        bachelor = record("2016 年星光大学计算机专业本科毕业", "graduatedFrom", "星光大学")
+        master = record("2019 年星光大学软件工程硕士毕业", "graduatedFrom", "星光大学")
+        old = record("2016 年我在杭州时喜欢吃东坡肉","likes","东坡肉")
+        current = record("我现在不喜欢吃东坡肉","likes","东坡肉","negative")
+        birth = record("我出生于杭州","bornIn","杭州")
+        other = record("我出生于南京","bornIn","南京")
+        for a,b in [(bachelor,master),(old,current)]:
+            for x,y in [(a,b),(b,a)]:
+                self.assertFalse(person_memory_model._records_equivalent(x,y))
+                self.assertFalse(person_memory_model._records_conflict(x,y))
+        self.assertTrue(person_memory_model._records_conflict(birth,other))
+        self.assertTrue(person_memory_model._records_conflict(other,birth))
+        self.assertFalse(person_memory_model._records_conflict(birth, dict(other,claimSubjectId="father")))
+        self.assertFalse(person_memory_model._records_conflict(birth, record("我出生于杭州市","bornIn","杭州市")))
+
+    def test_correction_preserves_the_event_and_does_not_guess_an_ambiguous_year(self):
+        text = "2016年我第一次喜欢吃糖葫芦。核对笔记后，实际是2018年。"
+        revised, spans = person_memory_model.effective_narrative(text, 1200)
+        self.assertIn("2018年我第一次喜欢吃糖葫芦", revised)
+        self.assertEqual(revised, "".join(text[a:b] for a, b in spans))
+        ambiguous, _ = person_memory_model.effective_narrative("2013年我搬家。" + text, 1200)
+        self.assertIn("核对", ambiguous)
+        self.assertNotIn("2016", ambiguous)
+
+    def test_latest_explicit_year_correction_supersedes_intermediate_corrections(self):
+        text = "我2016年毕业。我2015年搬家。更正毕业时间为2017年。实际毕业时间是2018年。"
+        for source, expected in [(text, "2018"), (text + "核对后毕业时间实际是2016年。", "2016")]:
+            revised, spans = person_memory_model.effective_narrative(source, 1200)
+            self.assertEqual(revised, "".join(source[a:b] for a, b in spans))
+            self.assertIn(expected + "年毕业", revised)
+            self.assertIn("2015年搬家", revised)
+            self.assertNotIn("2017", revised)
+            self.assertNotIn("2016" if expected == "2018" else "2018", revised)
+
+    def test_final_year_correction_is_applied_before_display_budget(self):
+        for size in (1199,1200,1201,1268,1288):
+            head = "我2016年毕业。我2015年搬家。"
+            tail = "。最后核对笔记，实际毕业时间是2018年。"
+            full = head + "填"*(size-len(head+tail)) + tail
+            entry = _entry(suffix=1,kind="experience",content={"summary":full})
+            model = build_person_memory_model([entry])
+            group = model["semanticConsolidation"]["groups"][0]
+            for value in (group["narrative"],str(model["biographyProjection"])):
+                self.assertIn("2018", value)
+                self.assertNotIn("2016", value)
+                self.assertIn("2015", value)
+            self.assertIn("2016",entry["content"]["summary"])
+
     def test_legacy_formal_memories_become_multi_facet_versioned_projections(self) -> None:
         entries = [
             _entry(

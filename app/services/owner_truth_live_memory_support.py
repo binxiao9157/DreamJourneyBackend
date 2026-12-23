@@ -11,6 +11,7 @@ import json
 import re
 from typing import Any, Mapping, Sequence
 
+from app.domain.owner_truth.echo_exclusions import usable_turns
 from app.services.owner_truth_live_memory_contract_errors import contract_failure
 
 
@@ -43,11 +44,12 @@ def build_live_memory_evidence_catalog(
     """
 
     catalog: list[dict[str, Any]] = []
+    allowed = {t.get("index"): t for t in usable_turns(turns, for_memory=True) if t.get("role") == "user"}
     for turn_ordinal, turn in enumerate(turns):
         if turn.get("role") != "user":
             continue
         turn_index = turn.get("index")
-        text = turn.get("text")
+        text = allowed.get(turn_index, {}).get("text")
         if (
             isinstance(turn_index, bool)
             or not isinstance(turn_index, int)

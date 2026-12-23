@@ -25,6 +25,10 @@ OUTPUT.mkdir(parents=True,exist_ok=True)
 with psycopg.connect(ADMIN,autocommit=True) as c:
     c.execute(psycopg.sql.SQL("CREATE DATABASE {} TEMPLATE template0 ENCODING 'UTF8'").format(psycopg.sql.Identifier(DB)))
 PostgresMigrator(dsn=DSN,migrations_dir=default_migrations_dir(),build_id='local-live-recovery').apply()
+# Fixture predates the occupied-seat guard in migration 0131.
+with psycopg.connect(DSN) as c:
+    c.execute("INSERT INTO registration_records(kind,id,payload) VALUES ('seats',%s,%s)",
+              (main.stable_user_id('13900000432'), json.dumps({"status":"occupied","source":"local-live-smoke"})))
 store=PostgresStore(dsn=DSN,pool_min_size=1,pool_max_size=5);store.open_pool(wait=True)
 main.store=store
 main.settings=replace(main.settings,owner_truth_live_recovery_enabled=True,owner_truth_live_long_memory_pipeline_enabled=True)
@@ -114,6 +118,10 @@ try:
         active['handler']=h.controlled_extractor(settings,turns=turns,memories=[] if question_only else [_typed_memory(value,[2*i+1]) for i,value in enumerate(texts)],store=store,expose_handler=True)[0]
         r=client.post(base,headers=headers,json=dict(commandId=name,threadId=tid,sessionId=sid,entryMode='live',productSessionId=name,recoveryProtocol='live-recovery-v1'));assert r.status_code==201,r.text
         receipt=r.json()['receipt']
+        status = client.get(base+'/'+sid+'/live-delivery-status', headers=headers, params={'productSessionId':name})
+        assert status.status_code == 200, status.text
+        for field in ('protocol', 'sessionId', 'generation', 'version'):
+            assert status.json()['recovery'][field] == r.json()['recovery'][field], field
         for turn in turns:
             if turn['index']==missing_seq:continue
             r=client.post(base+'/'+sid+'/messages',headers=headers,json=dict(commandId=name+str(turn['index']),threadId=tid,messageId=str(uuid.uuid4()),
@@ -240,6 +248,45 @@ try:
             assert not coords.get('firstPlannerFailure'),coords.get('firstPlannerFailure')
             assert len(coords['snapshots'])==2
         results[kind]=dict(partialSettled=True,reopenedSameBudget=True,secondRevisionPublished=True,duplicateIdempotent=True,scanNoFalseFailure=True)
+    # A control may reach the server after the first snapshot and preview.
+    cards,first=scene('late-exclusion',['我在厦门学过茶艺。','上一句别记。'],missing_seq=3)
+    card=next(t for t in cards if t['sourceId']==str(first[2]))
+    with psycopg.connect(DSN) as c:
+        sid,tid=c.execute("""SELECT s.session_id,i.current_thread_id
+            FROM owner_truth.live_recovery_snapshots s JOIN owner_truth.interview_sessions i
+            ON i.id=s.session_id WHERE s.source_id=%s""",(first[2],)).fetchone()
+    path=f"/v2/vaults/{vault}/live-memory-themes/{card['topicId']}"
+    value=dict(commandId=str(uuid.uuid4()),version=card['version'],proposalHash=card['proposalHash'],action='accept')
+    preview=client.post(path+'/preview',headers=headers,json=value)
+    assert preview.status_code==200,preview.text
+    proposal=preview.json()['groupProposal']
+    value.update(expectedMemoryRevision=proposal['baseMemoryRevision'],
+        expectedGroupProposalId=proposal['groupProposalId'],expectedGroupProposalHash=proposal['groupProposalHash'])
+    message=dict(protocol='live-recovery-v1',generation=1,commandId='late-exclusion3',threadId=str(tid),
+        messageId=str(uuid.uuid4()),expectedThreadVersion=1,expectedSessionVersion=1,text='上一句别记。',
+        role='owner',captureMode='live',clientSequenceNumber=3,capturedAt='2026-10-04T00:00:00Z')
+    for status in (201,200):
+        response=client.post(f'/v2/vaults/{vault}/interview-sessions/{sid}/recovery/messages',headers=headers,json=message)
+        assert response.status_code==status,response.text
+    pending=client.get(f'/v2/vaults/{vault}/live-memory-themes',headers=headers).json()['themes']
+    assert {t['topicId'] for t in pending}=={t['topicId'] for t in cards}-{card['topicId']}
+    assert client.post(path+'/preview',headers=headers,json=value).status_code==409
+    stale=client.post(path+'/confirm',headers=headers,json=value)
+    assert stale.status_code==409 and stale.json()['detail']['writeOutcome']=='notApplied',stale.text
+    before=len(model_requests)
+    for _ in range(3):
+        worker.run_once()
+    assert len(model_requests)==before, 'excluded text reached the organizer'
+    with psycopg.connect(DSN) as c:
+        assert c.execute("""SELECT revision,state FROM owner_truth.live_recovery_snapshots
+            WHERE session_id=%s ORDER BY revision""",(sid,)).fetchall()==[(1,'published'),(2,'noChange')]
+        assert c.execute("""SELECT state FROM owner_truth.live_memory_runs
+            WHERE product_session_id='late-exclusion'""").fetchone()==('published',)
+    results['late-exclusion']=dict(previousPreviewBlocked=True,otherCardsPreserved=True,noRetryExposure=True)
+    before=len(model_requests)
+    _,row=scene('nothing-kept','我小时候住在武汉，这句别记。',expected='noChange')
+    assert row[2] is None and len(model_requests)==before, 'withdrawn fact produced a source or model request'
+    results['nothing-kept']=dict(noSource=True,noModelRequest=True)
     _,row=scene('no-facts','你能讲一个故事吗？',question_only=True,expected='noChange')
     results['no-facts']=dict(noChangeSettlesRun=True)
     _,row=scene('empty-scene',[],expected='noChange')

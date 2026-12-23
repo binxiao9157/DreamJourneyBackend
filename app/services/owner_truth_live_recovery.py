@@ -14,6 +14,8 @@ import math
 from typing import Any, Mapping, Sequence
 from uuid import UUID, uuid5
 
+from app.domain.owner_truth.echo_exclusions import excluded_turns, filter_turns, owner_edit, usable_turns
+
 PROTOCOL = "live-recovery-v1"
 _NAMESPACE = UUID("e02ff043-a5f0-4c6e-9de9-c89a6e5ea0aa")
 
@@ -161,6 +163,15 @@ def transition(record: Mapping[str, Any], *, action: str, generation: int, now: 
         if final is not None and seq > final:
             raise LiveRecoveryConflict("messageOutsideFinalBoundary")
         result["messages"][str(seq)] = message
+        text = payload.get("ownerText")
+        if text is not None:
+            if message["role"] != "owner" or sha256(text.encode()).hexdigest() != message["contentHash"]:
+                raise LiveRecoveryConflict("messageControlIdentityMismatch")
+            edit = owner_edit(text)
+            if edit:
+                result.setdefault("ownerEdits", {})[str(seq)] = edit
+        if result.get("ownerEdits"):
+            result["excludedTurns"] = excluded_turns(result["messages"], result["ownerEdits"])
         if result["snapshots"]:
             result["pendingSnapshot"] = True
         elif result["state"] == "collecting" and now < _date(result["leaseDeadline"]):
@@ -268,13 +279,20 @@ class PostgresLiveRecoveryRepository:
 
     @staticmethod
     def _with_publication(cur,session_id,result):
-        cur.execute("""SELECT revision,state,publication_manifest FROM owner_truth.live_recovery_snapshots
+        cur.execute("""SELECT revision,state,publication_manifest,failure_code FROM owner_truth.live_recovery_snapshots
             WHERE session_id=%s ORDER BY revision DESC LIMIT 1""",(session_id,))
         row=cur.fetchone()
         if row is not None:
             result['publication']={'snapshotRevision':int(row['revision']),'state':row['state'],
                 'themeCount':len((row['publication_manifest'] or {}).get('themes',[])),
                 'isPartial':(row['publication_manifest'] or {}).get('completeness')=='partial'}
+            if row['state'] == 'failed':
+                result['publication']['failureCode'] = (
+                    'sourceUnavailable' if row.get('failure_code') in {
+                        'sourceInactive', 'sourceMissing', 'sourceVersionChanged', 'vaultInactive',
+                        'authorityEpochChanged', 'sourceOwnerMismatch', 'sourceAuthorityEpochChanged'
+                    } else 'organizationFailed'
+                )
         cur.execute("""SELECT
                 COUNT(*) FILTER(WHERE u.state IN ('planned','running')) AS pending,
                 COUNT(*) FILTER(WHERE u.state='completed') AS completed,
@@ -344,6 +362,43 @@ class PostgresLiveRecoveryRepository:
                 WHERE session_id=%s""", (Jsonb(capture.value_minimized_payload()),now,session_id))
             return {**progress(record), 'publicationAuthorized':True}
 
+    def reconcile_terminal_snapshots(self, *, job_id=None, apply=False):
+        """Read-only by default. Only an exact, terminal attempt may settle its snapshot."""
+        query = """
+            WITH matches AS (
+                SELECT p.id, min(a.error_code) AS reason
+                FROM owner_truth.live_recovery_snapshots p
+                JOIN owner_truth.live_recovery_sessions r ON r.session_id=p.session_id
+                JOIN owner_truth.sources s ON s.id=p.source_id
+                  AND s.owner_subject_id=r.owner_subject_id AND s.vault_id=r.vault_id
+                  AND s.authority_epoch=r.authority_epoch
+                  AND s.metadata->>'sessionId'=p.session_id::text
+                  AND s.metadata->>'productCaptureGeneration'=r.coordinates->>'generation'
+                  AND s.metadata->>'snapshotId'=p.id::text
+                  AND s.metadata->>'snapshotRevision'=p.revision::text
+                  AND s.metadata->>'snapshotHash'=p.snapshot_hash
+                JOIN async_effects.jobs j ON j.resource_id=s.id::text
+                  AND j.job_type='ownerTruth.live.recoverySnapshot' AND j.resource_type='source'
+                  AND j.vault_id=s.vault_id AND j.owner_subject_id=s.owner_subject_id
+                  AND j.authority_epoch=s.authority_epoch AND j.resource_version=s.source_version
+                JOIN async_effects.job_attempts a ON a.job_id=j.job_id AND a.operation_id=j.operation_id
+                  AND a.attempt=j.attempt AND a.stable_key=j.stable_key
+                WHERE p.state='pending' AND p.publication_manifest IS NULL
+                  AND j.state IN ('failed','blocked') AND j.terminal_at IS NOT NULL
+                  AND a.state='terminalFailed' AND a.error_code IS NOT NULL AND a.finished_at IS NOT NULL
+                GROUP BY p.id HAVING count(*)=1 AND (%s::uuid IS NULL OR bool_and(j.job_id=%s))
+            )
+        """
+        if apply:
+            query += """UPDATE owner_truth.live_recovery_snapshots p
+                SET state='failed',failure_code=m.reason FROM matches m
+                WHERE p.id=m.id AND p.state='pending' AND p.publication_manifest IS NULL RETURNING p.id"""
+        else:
+            query += "SELECT id FROM matches"
+        with self._cursor() as cur:
+            cur.execute(query, (job_id, job_id))
+            return [str(row['id']) for row in cur.fetchall()]
+
     def prepare_snapshot_source(self, *, snapshot_id, context, authority_epoch):
         """Build an immutable Source command from ledger rows, never request text.
 
@@ -385,6 +440,12 @@ class PostgresLiveRecoveryRepository:
                 turns.append(dict(index=int(key),messageId=str(message['id']),
                     role='user' if identity['role']=='owner' else 'assistant',
                     text=message['content_payload']['text'],captureMode='live',contentHash=identity['contentHash']))
+            if record.get("ownerEdits"):
+                turns = filter_turns(turns, record["ownerEdits"], record["excludedTurns"])
+            else:
+                turns = usable_turns(turns, for_memory=True)
+            for turn in turns:
+                turn["contentHash"] = sha256(turn["text"].encode()).hexdigest()
             owner_text='\n'.join(turn['text'] for turn in turns if turn['role']=='user')
             if not owner_text.strip():
                 raise LiveRecoveryConflict('snapshotHasNoOwnerText')
@@ -441,9 +502,19 @@ class PostgresLiveRecoveryRepository:
             if bound_source != source_id:
                 raise LiveRecoveryConflict('snapshotSourceMismatch')
             if source_id is None:
-                # This path is reserved for a frozen empty/assistant-only snapshot.
-                if manifest is not None or any(m['role']=='owner' for m in snapshot['snapshot']['messages'].values()):
+                if manifest is not None:
                     raise LiveRecoveryConflict('emptySnapshotHasOwnerText')
+                if any(m['role']=='owner' for m in snapshot['snapshot']['messages'].values()):
+                    # Never trust a caller's empty claim. Recompute exclusions
+                    # from the same locked, hash-verified original messages.
+                    try:
+                        self.prepare_snapshot_source(snapshot_id=snapshot_id, context=context,
+                                                     authority_epoch=authority_epoch)
+                    except LiveRecoveryConflict as error:
+                        if str(error) != 'snapshotHasNoOwnerText':
+                            raise
+                    else:
+                        raise LiveRecoveryConflict('emptySnapshotHasOwnerText')
                 state, failure_code = 'noChange', 'noOwnerText'
             else:
                 from app.domain.owner_truth.live_topics import digest
@@ -621,7 +692,9 @@ class PostgresLiveRecoveryRepository:
                         AND to_jsonb(p.snapshot_hash::text) = (r.coordinates->'snapshots'->(-1))->'hash'
                         AND p.state IN ('published', 'noChange')
                         AND NOT EXISTS (SELECT 1 FROM owner_truth.live_recovery_snapshots other
-                            WHERE other.session_id = r.session_id AND other.state IN ('pending', 'failed'))
+                            WHERE other.session_id = r.session_id AND (other.state = 'pending'
+                                OR (other.state = 'failed' AND (other.failure_code IS NULL
+                                    OR other.publication_manifest IS NOT NULL))))
                         AND EXISTS (SELECT 1 FROM owner_truth.live_memory_runs run
                             WHERE run.product_session_id = s.product_session_id AND run.vault_id = r.vault_id
                               AND run.owner_subject_id = r.owner_subject_id AND run.authority_epoch = r.authority_epoch
@@ -831,6 +904,20 @@ class LiveRecoverySnapshotScheduler:
                     command=repo.prepare_snapshot_source(snapshot_id=snapshot_id,context=context,authority_epoch=row['authority_epoch'])
                 except LiveRecoveryConflict as error:
                     if str(error) != 'snapshotHasNoOwnerText':raise
+                    # No Candidate job follows an empty snapshot. Let its final
+                    # private unit finish before consuming the only settlement trigger.
+                    cur.execute("""SELECT 1 FROM owner_truth.live_memory_work_units u
+                        JOIN owner_truth.live_memory_runs run ON run.id=u.run_id
+                        JOIN owner_truth.interview_sessions i ON i.product_session_id=run.product_session_id
+                            AND i.vault_id=run.vault_id AND i.owner_subject_id=run.owner_subject_id
+                        JOIN owner_truth.live_recovery_sessions r ON r.session_id=i.id
+                        WHERE i.id=%s AND run.authority_epoch=r.authority_epoch
+                          AND run.capture_generation=(r.coordinates->>'generation')::integer
+                          AND run.state IN ('collecting','organizing')
+                          AND u.state IN ('planned','running') AND u.kind='atomExtraction' LIMIT 1""",
+                        (row['session_id'],))
+                    if cur.fetchone() is not None:
+                        return {'status':'waiting','reason':'excludedTurnsSettling'}
                     # Empty/assistant-only input is explicit noChange, not an
                     # invented successful end or a candidate extraction failure.
                     repo.publish_snapshot(snapshot_id=snapshot_id,source_id=None,manifest=None,

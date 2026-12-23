@@ -847,6 +847,12 @@ def main() -> None:
                 corrected_content=memory_content(f"第{version}版正式记忆", place="老院子"),
                 second_confirmation=True,
             )
+            preview = service.preview(context=context, memory_id=memory_id, command=command)
+            command = replace(command,
+                expected_change_set_id=preview["expectedChangeSetId"],
+                expected_proposal_hash=preview["expectedProposalHash"],
+                expected_memory_revision=preview["expectedMemoryRevision"],
+            )
             result = service.correct(context=context, memory_id=memory_id, command=command)
             require(result.replacement_version == version, "correction must create the next version")
             if version == 2:

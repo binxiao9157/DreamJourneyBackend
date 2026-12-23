@@ -36,6 +36,7 @@ class OwnerTruthMemoryChangeSetGroupCommitMember:
     memory_id: str | None
     memory_version_id: str | None
     memory_version: int | None
+    change_set_operation: str | None = None
 
     @classmethod
     def from_results(
@@ -49,6 +50,7 @@ class OwnerTruthMemoryChangeSetGroupCommitMember:
             receipt_id=review.receipt_id,
             decision=review.decision.value,
             activation_outcome=activation.outcome,
+            change_set_operation=activation.change_set_operation,
             memory_id=activation.memory_id,
             memory_version_id=activation.memory_version_id,
             memory_version=activation.memory_version,
@@ -81,6 +83,7 @@ class OwnerTruthMemoryChangeSetGroupCommitMember:
             receipt_id=receipt_id,
             decision=decision,
             activation_outcome=activation_outcome,
+            change_set_operation=value.get("changeSetOperation"),
             memory_id=(str(value["memoryId"]) if value.get("memoryId") else None),
             memory_version_id=(
                 str(value["memoryVersionId"]) if value.get("memoryVersionId") else None
@@ -94,6 +97,7 @@ class OwnerTruthMemoryChangeSetGroupCommitMember:
             "receiptId": self.receipt_id,
             "decision": self.decision,
             "activationOutcome": self.activation_outcome,
+            **({"changeSetOperation": self.change_set_operation} if self.change_set_operation else {}),
             "memoryId": self.memory_id,
             "memoryVersionId": self.memory_version_id,
             "memoryVersion": self.memory_version,

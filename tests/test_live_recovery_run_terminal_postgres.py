@@ -116,6 +116,54 @@ def _check_empty_snapshot_no_change_finishes(lane):
 
 
 class RecoveryRunTerminalPostgresTests(unittest.TestCase):
+    def test_blocked_job_reconciles_only_bound_pending_snapshot_and_rolls_back(self):
+        with lane() as (conn, repo, run, snap, args):
+            from app.async_effects.contracts import AsyncEffectIntent, AsyncEffectTarget
+            from app.async_effects.repository import PostgresEffectKernelRepository
+            from app.async_effects.lease_repository import PostgresAsyncEffectLeaseRepository
+            source = str(uuid4())
+            def status():
+                return conn.execute("SELECT state,failure_code FROM owner_truth.live_recovery_snapshots WHERE id=%s",
+                                    (snap["id"],)).fetchone()
+            conn.execute("SAVEPOINT before_terminal")
+            # A published manifest is immutable. Use a separate synthetic pending revision.
+            pending = uuid4()
+            conn.execute("""INSERT INTO owner_truth.sources
+                (id,vault_id,owner_subject_id,source_kind,state,source_version,content_hash,
+                 policy_version,authority_epoch,row_version,metadata,content_payload)
+                SELECT %s,vault_id,owner_subject_id,source_kind,'deleted',source_version,content_hash,
+                       policy_version,authority_epoch,row_version,metadata||%s,content_payload
+                FROM owner_truth.sources WHERE id=%s""",
+                (source, Jsonb({"snapshotId":str(pending),"snapshotRevision":snap["revision"]+1}), snap["source_id"]))
+            conn.execute("""INSERT INTO owner_truth.live_recovery_snapshots
+                (id,session_id,revision,snapshot,snapshot_hash,source_id)
+                SELECT %s,session_id,revision+1,snapshot,snapshot_hash,%s
+                FROM owner_truth.live_recovery_snapshots WHERE id=%s""", (pending, source, snap["id"]))
+            def pending_status():
+                return conn.execute("SELECT state,failure_code FROM owner_truth.live_recovery_snapshots WHERE id=%s",
+                                    (pending,)).fetchone()
+            intent = AsyncEffectIntent(operation_type="ownerTruth.source.created",
+                job_type="ownerTruth.live.recoverySnapshot", payload_hash="a"*64,
+                target=AsyncEffectTarget(owner_subject_id=run["owner_subject_id"], vault_id=run["vault_id"],
+                    resource_type="source",resource_id=source,resource_version=1,
+                    purpose="candidateExtraction",authority_epoch=run["authority_epoch"]))
+            PostgresEffectKernelRepository(conn).accept(intent)
+            leases = PostgresAsyncEffectLeaseRepository(conn)
+            job = leases.claim_next(worker_id="test",lease_seconds=60,supported_job_types=[intent.job_type])
+            self.assertEqual(repo.reconcile_terminal_snapshots(job_id=job.job_id, apply=True), [])
+            leases.complete(job, outcome="blocked", error_code="sourceInactive")
+            self.assertEqual(repo.reconcile_terminal_snapshots(job_id=job.job_id), [str(pending)])
+            self.assertEqual(pending_status()["state"], "pending")
+            self.assertEqual(repo.reconcile_terminal_snapshots(job_id=job.job_id, apply=True), [str(pending)])
+            self.assertEqual(pending_status(), {"state":"failed", "failure_code":"sourceInactive"})
+            self.assertEqual(status()["state"], "published")
+            self.assertEqual(repo.reconcile_terminal_snapshots(job_id=job.job_id, apply=True), [])
+            conn.execute("ROLLBACK TO before_terminal")
+            self.assertEqual(status()["state"], "published")
+            self.assertIsNone(pending_status())
+            self.assertIsNone(conn.execute("SELECT state FROM async_effects.jobs WHERE job_id=%s",
+                                          (job.job_id,)).fetchone())
+
     def test_settles_and_replay_keeps_budget(self):
         with lane() as values: _check_publication_settles_and_replay_keeps_budget(values)
 

@@ -568,7 +568,9 @@ class InMemoryOwnerTruthCandidateReviewRepository:
                 self._receipts = before["receipts"]
                 raise
 
-    def list_pending(self, *, context: OwnerTruthCommandContext) -> tuple[OwnerTruthCandidateInboxItem, ...]:
+    def list_pending(self, *, context: OwnerTruthCommandContext,
+                     source_id: str | None = None, after: str | None = None,
+                     limit: int | None = None) -> tuple[OwnerTruthCandidateInboxItem, ...]:
         _assert_owner_context(context)
         with self._lock:
             vault = self._vault_states.get(context.vault_id)
@@ -577,9 +579,13 @@ class InMemoryOwnerTruthCandidateReviewRepository:
             current_memories = self._current_formal_memories(context=context)
             base_memory_revision = int(self._memory_revisions.get(context.vault_id, 0))
             items = []
-            for candidate in self._candidates.values():
+            for candidate in sorted(self._candidates.values(), key=lambda item: item.candidate_id):
+                if limit is not None and len(items) >= limit:
+                    break
                 if (
                     candidate.vault_id != context.vault_id
+                    or (source_id is not None and candidate.source_id != source_id)
+                    or (after is not None and candidate.candidate_id <= after)
                     or candidate.owner_subject_id != context.owner_subject_id
                     or candidate.decision is not CandidateDecision.PENDING
                     or candidate.authority_epoch != vault[2]
@@ -1205,7 +1211,8 @@ class InMemoryOwnerTruthCandidateReviewRepository:
         candidate: OwnerTruthCandidateSnapshot,
     ) -> OwnerTruthMemoryActivationResult:
         return OwnerTruthMemoryActivationResult(
-            outcome=outcome,
+            outcome="notApplicable" if record.get("activationOutcome") == "notApplicable" else outcome,
+            change_set_operation=(record.get("changeSet") or {}).get("operation"),
             receipt_id=receipt_id,
             candidate_id=candidate.candidate_id,
             decision=candidate.decision,
@@ -1572,6 +1579,7 @@ class InMemoryOwnerTruthCandidateReviewRepository:
                 "sourceVersion": plan.source_version,
                 "supersedesVersionId": plan.superseded_memory_version_id,
             }
+            self._memory_revisions[context.vault_id] = self._memory_revisions.get(context.vault_id, 0) + 1
             return OwnerTruthMemoryCorrectionActivationResult(
                 outcome="created",
                 receipt_id=plan.receipt_id,
@@ -1929,7 +1937,9 @@ class PostgresOwnerTruthCandidateReviewRepository:
             raise ValueError("an active database connection is required")
         self._connection = connection
 
-    def list_pending(self, *, context: OwnerTruthCommandContext) -> tuple[OwnerTruthCandidateInboxItem, ...]:
+    def list_pending(self, *, context: OwnerTruthCommandContext,
+                     source_id: str | None = None, after: str | None = None,
+                     limit: int | None = None) -> tuple[OwnerTruthCandidateInboxItem, ...]:
         _assert_owner_context(context)
         with self._cursor() as cursor:
             vault = self._active_vault(cursor, context=context, lock=False)
@@ -1951,7 +1961,9 @@ class PostgresOwnerTruthCandidateReviewRepository:
                   AND s.authority_epoch = %s
                   AND s.state = 'active'
                   AND COALESCE(s.metadata->>'origin','') <> 'liveRecoverySnapshot'
-                ORDER BY c.created_at ASC, c.id ASC
+                  AND (%s::uuid IS NULL OR c.source_id = %s::uuid)
+                  AND (%s::uuid IS NULL OR c.id > %s::uuid)
+                ORDER BY c.id ASC LIMIT %s
                 """,
                 (
                     context.vault_id,
@@ -1959,6 +1971,7 @@ class PostgresOwnerTruthCandidateReviewRepository:
                     int(vault["authority_epoch"]),
                     context.owner_subject_id,
                     int(vault["authority_epoch"]),
+                    source_id, source_id, after, after, limit,
                 ),
             )
             rows = cursor.fetchall()
@@ -2624,6 +2637,7 @@ class PostgresOwnerTruthCandidateReviewRepository:
                     receipt.candidate_before_hash, receipt.candidate_after_hash,
                     receipt.expected_change_set_id, receipt.expected_proposal_hash,
                     correction.id AS corrected_value_id,
+                    changeset.operation_kind,
                     changeset.activation_outcome,
                     changeset.target_memory_id, changeset.target_memory_version_id,
                     changeset.target_memory_version,
@@ -2644,10 +2658,9 @@ class PostgresOwnerTruthCandidateReviewRepository:
                  AND changeset.decision_receipt_id = receipt.id
                 LEFT JOIN owner_truth.memory_versions AS version
                   ON version.vault_id = receipt.vault_id
-                 AND (
-                    version.decision_receipt_id = receipt.id
-                    OR version.id = changeset.target_memory_version_id
-                 )
+                 AND CASE WHEN changeset.operation_kind = 'duplicate' AND changeset.activation_outcome = 'duplicate'
+                          THEN version.id = changeset.target_memory_version_id
+                          ELSE version.decision_receipt_id = receipt.id END
                 WHERE c.vault_id = %s
                   AND c.id = %s
                   AND c.owner_subject_id = %s
@@ -2664,6 +2677,8 @@ class PostgresOwnerTruthCandidateReviewRepository:
                 raise OwnerTruthCandidateReviewAccessDenied(
                     "Candidate does not exist in this Owner Vault"
                 )
+            if cursor.fetchone() is not None:
+                raise OwnerTruthCandidateReviewConflict("ambiguous DecisionReceipt activation")
             if row.get("receipt_id") is None:
                 return OwnerTruthCandidateDecisionLookupResult(result="notObserved")
             if str(row.get("actor_subject_id") or "") != context.owner_subject_id:
@@ -2672,9 +2687,12 @@ class PostgresOwnerTruthCandidateReviewRepository:
                 )
 
             decision = CandidateDecision(str(row["decision"]))
-            if decision in {CandidateDecision.REJECTED, CandidateDecision.INVALIDATED}:
+            no_fact = (decision is CandidateDecision.ACCEPTED and row.get("operation_kind") == "noPersonalFact"
+                       and row.get("activation_outcome") == "notApplicable" and not row.get("written_memory_version_id"))
+            if no_fact or decision in {CandidateDecision.REJECTED, CandidateDecision.INVALIDATED}:
                 activation = OwnerTruthMemoryActivationResult(
                     outcome="notApplicable",
+                    change_set_operation=row.get("operation_kind"),
                     receipt_id=str(row["receipt_id"]),
                     candidate_id=candidate_id,
                     decision=decision,
@@ -2685,21 +2703,16 @@ class PostgresOwnerTruthCandidateReviewRepository:
                     content_hash=None,
                 )
             else:
-                memory_id = row.get("written_memory_id") or row.get("target_memory_id")
-                memory_version_id = (
-                    row.get("written_memory_version_id")
-                    or row.get("target_memory_version_id")
-                )
-                memory_version = (
-                    row.get("written_memory_version")
-                    or row.get("target_memory_version")
-                )
+                memory_id = row.get("written_memory_id")
+                memory_version_id = row.get("written_memory_version_id")
+                memory_version = row.get("written_memory_version")
                 if not memory_id or not memory_version_id or memory_version is None:
                     raise OwnerTruthCandidateReviewConflict(
                         "persisted DecisionReceipt is missing its MemoryVersion result"
                     )
                 activation = OwnerTruthMemoryActivationResult(
                     outcome=str(row.get("activation_outcome") or "created"),
+                    change_set_operation=row.get("operation_kind"),
                     receipt_id=str(row["receipt_id"]),
                     candidate_id=candidate_id,
                     decision=decision,
@@ -3027,7 +3040,7 @@ class PostgresOwnerTruthCandidateReviewRepository:
     ) -> Mapping[str, Any] | None:
         cursor.execute(
             """
-            SELECT id, activation_outcome, target_memory_id,
+            SELECT id, activation_outcome, operation_kind, target_memory_id,
                 target_memory_version_id, target_memory_version
             FROM owner_truth.memory_changesets
             WHERE vault_id = %s AND decision_receipt_id = %s
@@ -3079,6 +3092,7 @@ class PostgresOwnerTruthCandidateReviewRepository:
         if persisted_outcome == "notApplicable":
             return OwnerTruthMemoryActivationResult(
                 outcome=persisted_outcome,
+                change_set_operation=record.get("operation_kind"),
                 receipt_id=receipt_id,
                 candidate_id=candidate.candidate_id,
                 decision=candidate.decision,
@@ -3105,6 +3119,7 @@ class PostgresOwnerTruthCandidateReviewRepository:
             )
         return OwnerTruthMemoryActivationResult(
             outcome="deduplicated",
+            change_set_operation=record.get("operation_kind"),
             receipt_id=receipt_id,
             candidate_id=candidate.candidate_id,
             decision=candidate.decision,
@@ -3418,6 +3433,7 @@ class PostgresOwnerTruthCandidateReviewRepository:
         )
         return OwnerTruthMemoryActivationResult(
             outcome=changeset_plan.outcome,
+            change_set_operation=changeset_plan.change_set.operation.kind.value,
             receipt_id=receipt_id,
             candidate_id=candidate.candidate_id,
             decision=decision,
@@ -3821,6 +3837,12 @@ class PostgresOwnerTruthCandidateReviewRepository:
                     )
                 ),
             )
+            cursor.execute(
+                """INSERT INTO owner_truth.memory_revisions (vault_id, revision) VALUES (%s, 1)
+                   ON CONFLICT (vault_id) DO UPDATE
+                   SET revision = owner_truth.memory_revisions.revision + 1, updated_at = now()""",
+                (context.vault_id,),
+            )
         return OwnerTruthMemoryCorrectionActivationResult(
             outcome="created",
             receipt_id=plan.receipt_id,
@@ -4140,13 +4162,17 @@ class OwnerTruthCandidateReviewService:
     def __init__(self, store: OwnerTruthCandidateReviewStore):
         self._store = store
 
-    def list_pending(self, *, context: OwnerTruthCommandContext) -> tuple[OwnerTruthCandidateInboxItem, ...]:
+    def list_pending(self, *, context: OwnerTruthCommandContext,
+                     source_id: str | None = None, after: str | None = None,
+                     limit: int | None = None) -> tuple[OwnerTruthCandidateInboxItem, ...]:
         _assert_owner_context(context)
         with self._request_unit_of_work(
             correlation_id=f"owner-truth-candidate-inbox-{context.vault_id}",
             command_id="ownerTruthCandidateInbox",
         ):
-            return self._store.owner_truth_candidate_review_repository().list_pending(context=context)
+            return self._store.owner_truth_candidate_review_repository().list_pending(
+                context=context, source_id=source_id, after=after, limit=limit,
+            )
 
     def memory_revision(self, *, context: OwnerTruthCommandContext) -> int:
         """Read the Vault-wide revision used for an optimistic review write."""

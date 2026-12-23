@@ -5,6 +5,23 @@ one UoW. No source text or model response is trusted as a Candidate binding.
 """
 from app.domain.owner_truth.live_topics import LiveThemeConflict, digest, next_theme_revision, supported_atom_catalog
 
+# A revision can retain members of several earlier snapshots. Check the source
+# of each member before pagination or CAS, not just the latest topic source.
+_VISIBLE_MEMBERS = """NOT EXISTS (
+    SELECT 1 FROM owner_truth.live_memory_topic_members member
+    LEFT JOIN owner_truth.memory_candidates c ON c.id=member.candidate_id
+    LEFT JOIN owner_truth.sources src ON src.id=c.source_id
+    LEFT JOIN owner_truth.live_recovery_snapshots p ON p.source_id=src.id
+    LEFT JOIN owner_truth.live_recovery_sessions session ON session.session_id=p.session_id
+    WHERE member.topic_id=t.id AND member.version=t.current_version AND (
+        session.session_id IS NULL OR src.state<>'active' OR src.authority_epoch<>t.authority_epoch
+        OR src.vault_id<>t.vault_id OR src.owner_subject_id<>t.owner_subject_id
+        OR session.coordinates->'excludedTurns' ?| ARRAY(
+            SELECT jsonb_array_elements_text(c.payload->'content'->'sourceTurnIndices')
+        )
+    )
+)"""
+
 def fact_fingerprint(content):
     # Evidence location may move to a new immutable Source; typed fact meaning
     # must not change merely because its support was copied to a new revision.
@@ -54,11 +71,12 @@ class PostgresLiveTopicRepository:
             except (ValueError,TypeError):raise LiveThemeConflict('invalidThemePage') from None
         with self._cursor() as cur:
             epoch=self._authority(cur,context,lock=False)
-            cur.execute("""SELECT r.payload, s.created_at AS source_created_at FROM owner_truth.live_memory_topics t
+            cur.execute(f"""SELECT r.payload, s.created_at AS source_created_at FROM owner_truth.live_memory_topics t
                 JOIN owner_truth.live_memory_topic_revisions r ON r.topic_id=t.id AND r.version=t.current_version
                 JOIN owner_truth.sources s ON s.id=r.source_id
                 WHERE t.vault_id=%s AND t.owner_subject_id=%s AND t.authority_epoch=%s AND t.state='pending'
                   AND s.state='active' AND s.authority_epoch=t.authority_epoch AND s.owner_subject_id=t.owner_subject_id
+                  AND {_VISIBLE_MEMBERS}
                   AND (%s::uuid IS NULL OR t.id>%s::uuid)
                 ORDER BY t.id LIMIT %s""",(context.vault_id,context.owner_subject_id,epoch,after_id,after_id,limit+1))
             rows=cur.fetchall();page=[]
@@ -108,11 +126,12 @@ class PostgresLiveTopicRepository:
         """
         with self._cursor() as cur:
             epoch=self._authority(cur,context)
-            cur.execute("""SELECT t.id FROM owner_truth.live_memory_topics t
+            cur.execute(f"""SELECT t.id FROM owner_truth.live_memory_topics t
                 JOIN owner_truth.live_memory_topic_revisions r ON r.topic_id=t.id AND r.version=t.current_version
                 JOIN owner_truth.sources s ON s.id=r.source_id
                 WHERE t.vault_id=%s AND t.owner_subject_id=%s AND t.authority_epoch=%s
                   AND s.state='active' AND s.authority_epoch=t.authority_epoch AND s.owner_subject_id=t.owner_subject_id
+                  AND {_VISIBLE_MEMBERS}
                 ORDER BY ((r.payload->'factHashes') ?| %s) DESC,
                   EXISTS(SELECT 1 FROM owner_truth.live_memory_topic_members m WHERE m.topic_id=t.id
                     AND m.version=t.current_version AND m.atom_id=ANY(%s)) DESC,t.created_at DESC,t.id LIMIT %s""",
@@ -257,6 +276,11 @@ class PostgresLiveTopicRepository:
             current=self._read(cur,topic_id,context,epoch)
             if ((not allow_terminal and current['state']!='pending') or type(expected_version) is not int or current['version']!=expected_version
                 or current['proposalHash']!=expected_hash):raise LiveThemeConflict('themeVersionChanged')
+            if current['state']=='pending':
+                cur.execute(f"""SELECT 1 FROM owner_truth.live_memory_topics t
+                    WHERE t.id=%s AND {_VISIBLE_MEMBERS}""", (topic_id,))
+                if cur.fetchone() is None:
+                    raise LiveThemeConflict('themeVersionChanged')
             # Revalidate every constituent source and candidate under the same
             # transaction as group preview/confirmation, including retained history.
             catalog=self._catalog_for_revision(cur,current,context,epoch)

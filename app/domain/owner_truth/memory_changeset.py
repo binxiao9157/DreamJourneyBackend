@@ -21,11 +21,13 @@ from uuid import UUID, uuid5
 
 from .candidate_decisions import OwnerTruthCandidateSnapshot
 from .contracts import MemoryKind, OwnerTruthContractError, require_nonblank, require_uuid
+from .fact_scope import birth_place, different_scope, fact_scope, place_conflict
 from .ontology import (
     OWNER_TRUTH_SCHEMA_VERSION_V5,
     canonicalize_memory_payload,
     enrich_memory_payload_v5,
     reextract_owner_corrected_memory_payload,
+    merge_owner_facet_edits,
     validate_memory_payload,
 )
 
@@ -306,11 +308,12 @@ def _time_relation(
 
 def _scope_key(content: Mapping[str, Any]) -> tuple[str, str, str, str]:
     qualifiers = _qualifiers(content)
+    scope = fact_scope(content)
     return (
         _normal_text(qualifiers.get("currentApplicability")),
         _entity_label(qualifiers.get("place")),
         _normal_text(qualifiers.get("scenario")),
-        "|".join(_meaningful_time_key(content)),
+        "|".join(_meaningful_time_key(content)) + (_canonical_json(scope) if scope else ""),
     )
 
 
@@ -338,6 +341,8 @@ def _assertion_key(content: Mapping[str, Any]) -> tuple[str, str, str, str]:
     # precedence to tolerate harmless sentence rephrasing.
     value = object_label or statement
     subject = _normal_text(content.get("claimSubjectId") or content.get("memorySubjectId"))
+    if subject and birth_place(content):
+        return subject, "identity", "birthPlace", ""
     return subject, fact_type, predicate, value
 
 
@@ -1237,8 +1242,18 @@ def build_memory_changeset(
                 and target_polarity != "unknown"
                 and candidate_polarity != target_polarity
             )
-            same_non_temporal_scope = candidate_scope[:3] == target_scope[:3]
-            if polarity_conflicts and same_non_temporal_scope and temporal_relation != "disjoint":
+            same_non_temporal_scope = (
+                candidate_scope[:3] == target_scope[:3]
+                and not different_scope(candidate_content, target_content, conflict=True)
+            )
+            if place_conflict(birth_place(candidate_content), birth_place(target_content)):
+                operation = _operation(
+                    kind=OwnerTruthMemoryChangeOperationKind.DISPUTE,
+                    candidate=candidate, candidate_content=candidate_content, target=target,
+                    reason="conflictingBirthPlaces", changed_fields=("object",),
+                    added_evidence_count=len(new_evidence),
+                )
+            elif polarity_conflicts and same_non_temporal_scope and temporal_relation != "disjoint":
                 # Different calendar strings do not make a contradiction safe:
                 # overlapping, open-ended, or unparseable periods require a
                 # visible dispute/clarification instead of parallel facts.
@@ -1441,7 +1456,7 @@ def candidate_with_resolved_content(
     else:
         normalized_content = canonicalize_memory_payload(
             kind=candidate.memory_kind,
-            payload=content,
+            payload=merge_owner_facet_edits(candidate.content, content),
             schema_version=schema_version,
         )
     validation = validate_memory_payload(

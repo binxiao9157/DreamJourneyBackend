@@ -21,6 +21,7 @@ from typing import Any, Iterable, Mapping
 import unicodedata
 
 from .contracts import MemoryKind
+from .fact_scope import birth_place, different_scope, effective_narrative, place_conflict
 from .ontology import (
     OWNER_TRUTH_FACET_NAMES,
     OWNER_TRUTH_SEMANTIC_FACETS,
@@ -37,7 +38,7 @@ PERSON_BIOGRAPHY_PROJECTION_SCHEMA_VERSION = "owner-truth-biography-projection-v
 PERSON_SEMANTIC_CONSOLIDATION_SCHEMA_VERSION = (
     "owner-truth-semantic-consolidation-v1"
 )
-PERSON_MEMORY_MODEL_ALGORITHM_VERSION = "evidence-bound-person-model-v2"
+PERSON_MEMORY_MODEL_ALGORITHM_VERSION = "evidence-bound-person-model-v3"
 
 _WHITESPACE = re.compile(r"\s+")
 _SEMANTIC_TEXT_NOISE = re.compile(r"[^0-9a-z\u3400-\u9fff]+")
@@ -201,6 +202,7 @@ def _normalize_entry(entry: Mapping[str, Any]) -> dict[str, Any]:
         else enrich_memory_payload_v4(kind=kind, payload=content)
     )
     semantic = enriched["semantic"]
+    narrative, spans = effective_narrative(semantic["narrative"], _MAX_TEXT)
     qualifiers = enriched.get("qualifiers")
     typed_time = qualifiers.get("validTime") if isinstance(qualifiers, Mapping) else None
     event_time = typed_time if isinstance(typed_time, Mapping) else semantic["eventTime"]
@@ -218,8 +220,9 @@ def _normalize_entry(entry: Mapping[str, Any]) -> dict[str, Any]:
         "contentSchemaVersion": content_schema_version,
         "primaryKind": semantic["primaryKind"],
         "facets": list(semantic["facets"]),
-        "title": semantic["title"],
-        "narrative": semantic["narrative"],
+        "title": narrative.rstrip("。！？!?；;")[:72],
+        "narrative": narrative,
+        **({"narrativeSourceRanges": spans} if spans else {}),
         "eventTime": event_time,
         "entities": list(semantic["entities"]),
         "emotionEvidence": list(semantic["emotionEvidence"]),
@@ -328,6 +331,8 @@ def _explicit_claim_subject_key(record: Mapping[str, Any]) -> str | None:
 
 def _semantic_assertion(record: Mapping[str, Any]) -> tuple[str, str, str] | None:
     subject = _claim_subject_key(record)
+    if subject != "unknown:unidentified" and (place := birth_place(record)):
+        return subject, "identity.birthPlace", _semantic_text(place)
     fact_type = _semantic_text(record.get("factType"))
     predicate = _semantic_text(record.get("predicate"))
     typed_object = record.get("object")
@@ -408,7 +413,10 @@ def _records_conflict(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool
         return False
     left_assertion = _semantic_assertion(left)
     right_assertion = _semantic_assertion(right)
-    if _records_have_disjoint_explicit_time(left, right):
+    if (left_assertion and right_assertion and left_assertion[:2] == right_assertion[:2]
+            and left_assertion[1] == "identity.birthPlace"):
+        return place_conflict(left_assertion[2], right_assertion[2])
+    if _records_have_disjoint_explicit_time(left, right) or different_scope(left, right, conflict=True):
         return False
     return (
         left_assertion is not None
@@ -427,6 +435,7 @@ def _records_equivalent(left: Mapping[str, Any], right: Mapping[str, Any]) -> bo
         or left.get("sensitivity") != right.get("sensitivity")
         or left.get("perspectiveType") != right.get("perspectiveType")
         or _records_conflict(left, right)
+        or different_scope(left, right)
         or _records_have_disjoint_explicit_time(left, right)
     ):
         return False
@@ -544,6 +553,8 @@ def _consolidated_record(
         "memoryKind": representative["memoryKind"],
         "title": narrative.rstrip("。！？!?；;")[:72],
         "narrative": narrative,
+        **({"narrativeSourceRanges": representative["narrativeSourceRanges"]}
+           if status != "conflict" and representative.get("narrativeSourceRanges") else {}),
         "facets": facets,
         "supportingMemoryCount": len(memory_ids),
         "supportingMemoryIds": memory_ids,

@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 import unittest
+from dataclasses import replace
+from unittest.mock import Mock
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -428,6 +430,49 @@ class OwnerTruthInterviewInputAPITests(unittest.TestCase):
             blocked_append.json()["detail"]["code"],
             "ownerTruthInterviewSessionConflict",
         )
+
+    def test_live_recovery_requires_both_switches_and_returns_persisted_progress(self):
+        _, headers, _ = self._login("13800139649")
+        vault, session, product = "vault-live-recovery", str(uuid4()), "live-recovery-fixture"
+        protocol = "live-recovery-v1"
+        payload = dict(commandId=str(uuid4()), threadId=str(uuid4()), sessionId=session,
+                       entryMode="live", productSessionId=product, recoveryProtocol=protocol)
+        repo = Mock()
+        repo.enroll.return_value = dict(protocol=protocol, sessionId=session, generation=1, version=1)
+        repo.contains.return_value = True
+        repo.read.return_value = dict(repo.enroll.return_value, version=2, continuousSequence=1)
+        self.store.owner_truth_live_recovery_repository = lambda: repo
+        self.store.owner_truth_live_long_memory_repository = Mock()
+        self.store.readiness_probe = lambda: {"status": "ready"}
+        for recovery, pipeline in [(False, False), (True, False), (False, True), (True, True)]:
+            with self.subTest(recovery=recovery, pipeline=pipeline), patch.object(
+                main_module, "settings", replace(main_module.settings,
+                    owner_truth_live_recovery_enabled=recovery,
+                    owner_truth_live_long_memory_pipeline_enabled=pipeline)
+            ):
+                enabled = recovery and pipeline
+                self.assertEqual(main_module.runtime_config()["liveRecoveryProtocols"],
+                                 [protocol] if enabled else [])
+                started = client.post(self._start_path(vault), headers=headers, json=payload)
+                self.assertEqual(started.status_code, 201 if enabled else 503, started.text)
+                if not enabled:
+                    repo.enroll.assert_not_called()
+                    continue
+                status_path = self._live_delivery_status_path(vault, session)
+                response = client.get(status_path, headers=headers, params={"productSessionId": product})
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json()["recovery"], repo.read.return_value)
+                self.assertEqual(repo.read.call_args.kwargs["authority_epoch"],
+                                 response.json()["session"]["authorityEpoch"])
+                repo.enroll.assert_called_once()
+                repo.contains.return_value = False
+                legacy = client.get(status_path, headers=headers, params={"productSessionId": product})
+                self.assertNotIn("recovery", legacy.json())
+                self.store.readiness_probe = lambda: {"status": "degraded"}
+                self.assertEqual(main_module.runtime_config()["liveRecoveryProtocols"], [])
+                rejected = client.post(self._start_path(vault), headers=headers, json=payload)
+                self.assertEqual(rejected.status_code, 503, rejected.text)
+                repo.enroll.assert_called_once()
 
     def test_live_delivery_status_reads_exact_persisted_sequence_after_end(self) -> None:
         _, headers, _ = self._login("13800139649")

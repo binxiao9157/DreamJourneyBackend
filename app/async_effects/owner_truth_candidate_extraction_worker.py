@@ -9,6 +9,7 @@ text never appears in worker output, logs, or a public API.
 """
 
 from __future__ import annotations
+from app.domain.owner_truth.echo_exclusions import usable_turns
 
 import argparse
 from dataclasses import dataclass
@@ -539,7 +540,7 @@ class DeterministicOwnerTruthCandidateExtractor:
             return None
         owner_texts = [
             str(turn.get("text") or "").strip()
-            for turn in raw_turns
+            for turn in usable_turns(raw_turns, for_memory=True)
             if isinstance(turn, dict) and turn.get("role") == "user"
         ]
         owner_texts = [text for text in owner_texts if text]
@@ -698,7 +699,16 @@ class ModelAssistedOwnerTruthLiveConversationExtractor:
                 item.get("unitId") == lease.plan.unit_id
                 for item in snapshot.get("attempts") or []
             )
-        chunk = [dict(turn) for turn in lease.turns]
+        chunk = usable_turns(lease.turns, for_memory=True)
+        if not any(turn["role"] == "user" for turn in chunk):
+            self._run_repository.record_unit_result(
+                plan=lease.plan, atoms=[], output_hash=sha256(b"[]").hexdigest(),
+                coverage={"requiredUserTurnIndices": [], "fragmentCoverage": [],
+                          "excludedUserTurnIndices": [item["index"] for item in lease.plan.ownership]},
+                lease_owner=lease.lease_owner, lease_generation=lease.lease_generation,
+            )
+            return {"status": "completed", "reason": "noOwnerEvidence",
+                    "atomCount": 0, "unitId": lease.plan.unit_id}
         try:
             validated, required, excluded, fragment_coverage = self._organize_validate_fragment(
                 chunk=chunk,
@@ -3311,7 +3321,7 @@ class ModelAssistedOwnerTruthLiveConversationExtractor:
                 "role": turn.get("role"),
                 "text": turn.get("text"),
             }
-            for turn in raw_turns
+            for turn in usable_turns(raw_turns, for_memory=True)
         ]
 
     @staticmethod
@@ -3661,6 +3671,12 @@ class OwnerTruthCandidateExtractionWorkerRuntime:
         except Exception:
             return
 
+    def _settle_failed_snapshot(self, intent, lease):
+        if intent.job_type == "ownerTruth.live.recoverySnapshot":
+            self._store.owner_truth_live_recovery_repository().reconcile_terminal_snapshots(
+                job_id=lease.job_id, apply=True
+            )
+
     def _consume_current_lease(self, lease: AsyncEffectJobLease) -> dict[str, Any]:
         # Read the immutable Source in a short transaction, then release the
         # database connection before any model/provider network wait begins.
@@ -3693,6 +3709,7 @@ class OwnerTruthCandidateExtractionWorkerRuntime:
                     outcome="blocked",
                     error_code=admission.reason_code,
                 )
+                self._settle_failed_snapshot(intent, lease)
                 return self._payload(
                     status="blocked",
                     reason=admission.reason_code,
@@ -3780,6 +3797,7 @@ class OwnerTruthCandidateExtractionWorkerRuntime:
                     outcome="blocked",
                     error_code=result.reason_code,
                 )
+                self._settle_failed_snapshot(intent, lease)
                 return self._payload(
                     status="blocked",
                     reason=result.reason_code,
@@ -4113,6 +4131,7 @@ class OwnerTruthCandidateExtractionWorkerRuntime:
                         outcome="blocked",
                         error_code=admission.reason_code,
                     )
+                    self._settle_failed_snapshot(intent, lease)
                     return self._payload(
                         status="blocked",
                         reason=admission.reason_code,
@@ -4140,6 +4159,7 @@ class OwnerTruthCandidateExtractionWorkerRuntime:
                         outcome="blocked",
                         error_code=extraction_result.reason_code,
                     )
+                    self._settle_failed_snapshot(intent, lease)
                     return self._payload(
                         status="blocked",
                         reason=extraction_result.reason_code,
@@ -4150,18 +4170,13 @@ class OwnerTruthCandidateExtractionWorkerRuntime:
                         extraction_result=extraction_result,
                     )
 
-                if intent.job_type == "ownerTruth.live.recoverySnapshot":
-                    repo=self._store.owner_truth_live_topic_repository()
-                    with repo._cursor() as cur:
-                        cur.execute("UPDATE owner_truth.live_recovery_snapshots SET state='failed' WHERE source_id=%s AND publication_manifest IS NULL",
-                            (source.source_id,))
-
                 completion = lease_repository.complete(
                     lease,
                     outcome="failed",
                     error_code=failure.code,
                     terminal_reason_code=_TERMINAL_FAILURE_REASON,
                 )
+                self._settle_failed_snapshot(intent, lease)
                 admission_record = admit_dead_letter(
                     intent=intent,
                     job_state=AsyncEffectJobState.FAILED,

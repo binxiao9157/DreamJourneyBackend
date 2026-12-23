@@ -305,6 +305,23 @@ class OwnerTruthCandidateReviewAPITests(unittest.TestCase):
             "ownerTruthCandidateReviewUnavailable",
         )
 
+    def test_inbox_applies_source_before_cursor_and_page_limit(self) -> None:
+        owner, headers = self._login("13800139102")
+        vault = "vault-source-page"
+        items = sorted((self._candidate(vault_id=vault, owner_subject_id=owner) for _ in range(3)),
+                       key=lambda item: item.candidate_id)
+        for item in reversed(items):
+            self._seed(item)
+        path = f"/v2/vaults/{vault}/candidates"
+        first = client.get(path, headers=headers, params={"limit": 1}).json()
+        self.assertEqual([c["candidateId"] for c in first["candidates"]], [items[0].candidate_id])
+        page = client.get(path, headers=headers, params={
+            "after": first["nextAfter"], "limit": 1, "sourceId": items[2].source_id,
+        }).json()
+        self.assertEqual([c["candidateId"] for c in page["candidates"]], [items[2].candidate_id])
+        self.assertIsNone(page["nextAfter"])
+        self.assertEqual(client.get(path, headers=headers, params={"limit": 0}).status_code, 422)
+
     def test_owner_can_list_decide_activate_memory_and_replay(self) -> None:
         owner_id, headers = self._login("13800139102")
         vault_id = "vault-api-owner-review"
@@ -437,6 +454,34 @@ class OwnerTruthCandidateReviewAPITests(unittest.TestCase):
         self.assertNotIn(command_id, wrong_owner.text)
         self.assertNotIn(owner_id, wrong_owner.text)
         self.assertNotEqual(owner_id, other_owner_id)
+
+    def test_no_fact_receipt_matches_first_lookup_and_replay(self):
+        owner, headers = self._login("13800139142")
+        vault = "vault-question-only"
+        candidate = self._candidate(vault_id=vault, owner_subject_id=owner)
+        content = enrich_memory_payload_v5(kind=MemoryKind.KNOWLEDGE,
+            payload={"statement":"我是哪所学校毕业的？","knowledgeType":"education",
+                     "domains":["knowledgeSkills"],"factType":"knowledge","predicate":"graduatedFrom",
+                     "object":{"label":"","category":"university"}},
+            provenance={"mode":"selfReport"},memory_subject_id="person-owner",claim_subject_id="person-owner")
+        self._seed(replace(candidate, memory_kind=MemoryKind.KNOWLEDGE,
+            content_schema_version=OWNER_TRUTH_SCHEMA_VERSION_V5, content_hash=_content_hash(content),
+            payload=dict(candidate.payload,content=content,contentSchemaVersion=OWNER_TRUTH_SCHEMA_VERSION_V5)))
+        path = f"/v2/vaults/{vault}/candidates/{candidate.candidate_id}"
+        proposed = client.post(path+"/changeset-preview",headers=headers,json={}).json()["proposedChangeSet"]
+        command = dict(commandId="question-only-test",expectedCandidateVersion=1,action="accept",
+                       reasonCode="ownerReviewed",expectedChangeSetId=proposed["changeSetId"],
+                       expectedMemoryRevision=0,expectedProposalHash=proposed["proposalHash"])
+        first = client.post(path+"/decisions",headers=headers,json=command)
+        self.assertEqual(first.status_code, 201, first.text)
+        replay = client.post(path+"/decisions",headers=headers,json=command)
+        lookup = client.get(path+"/decision-result",
+            headers={**headers,"X-DreamJourney-Review-Command-Id":command["commandId"]})
+        for result in (first.json(),replay.json(),lookup.json()["decisionResult"]):
+            self.assertEqual(result["receipt"]["decision"], "accepted")
+            self.assertEqual(result["memoryActivation"]["status"], "notApplicable")
+            self.assertIsNone(result["memoryActivation"]["memoryVersionId"])
+            self.assertEqual(result["memoryActivation"]["changeSetOperation"], "noPersonalFact")
 
     def test_v5_candidate_binds_an_owner_visible_changeset_before_decision(self) -> None:
         owner_id, headers = self._login("13800139142")

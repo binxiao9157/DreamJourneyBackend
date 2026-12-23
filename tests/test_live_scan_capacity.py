@@ -244,6 +244,16 @@ class LiveScanCapacityTests(unittest.TestCase):
                 changes = repo.scan(now=scan_now, limit=1)
                 self.assertEqual([item['sessionId'] for item in changes], [str(snap['session_id'])])
 
+    def test_terminal_failure_does_not_starve_new_ready_session_after_later_success(self):
+        with lane() as (conn, repo, run, snap, _):
+            old_at, _, new_at, scan_now = _window(conn)
+            _settle_short_a(conn, run, snap, next_scan_at=old_at, older_bad_state='published')
+            _settle_short_a(conn, run, snap, next_scan_at=old_at, older_bad_state='failed')
+            conn.execute("""UPDATE owner_truth.live_recovery_snapshots SET failure_code='sourceInactive'
+                         WHERE session_id=%s AND revision=%s""", (snap['session_id'], snap['revision']+1))
+            closing = _clone_closing_session(conn, run, snap, at=new_at, final_sequence=1)
+            self.assertEqual([s['sessionId'] for s in repo.scan(now=scan_now, limit=1)], [str(closing)])
+
     def test_non_published_run_still_scanned(self):
         for run_state in ('organizing', 'failed'):
             with self.subTest(run_state=run_state), lane() as (conn, repo, run, snap, _):

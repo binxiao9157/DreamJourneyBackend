@@ -162,6 +162,44 @@ class DeepSeekEchoAnswerProxyTests(unittest.TestCase):
 
 
 class EchoAnswerAPITests(unittest.TestCase):
+    def test_personal_history_forgets_excluded_fragment_and_previous_reply(self):
+        def ask(text):
+            response = self.client.post("/echo/answers", json={
+                "userId":"echo-owner","productSessionId":"controls","query":text})
+            self.assertEqual(response.status_code, 200, response.text)
+
+        with patch.object(DeepSeekEchoAnswerProxy, "request_answer", return_value="好的") as model:
+            ask("我喜欢游泳。我给小篮子系了紫色丝带，这段别记成记忆")
+            ask("继续聊吧")
+            history = model.call_args.kwargs["recent_turns"]
+            self.assertIn("游泳", str(history))
+            self.assertNotIn("紫色", str(history))
+            ask("我上周去了南昌。")
+            ask("上一句别记。")
+            ask("上一句别记。")
+            ask("接着说吧")
+            self.assertNotIn("南昌", str(model.call_args.kwargs["recent_turns"]))
+            self.assertIn("游泳", str(model.call_args.kwargs["recent_turns"]))
+            ask("他跟我说“这句别记”。")
+            ask("后来呢")
+            self.assertIn("他跟我说", str(model.call_args.kwargs["recent_turns"]))
+
+    def test_archive_deletion_drops_old_reply_in_same_session(self):
+        owner = "echo-session-archive"
+        self.store.add_archive_item(owner, {"id":"school","kind":"text","title":"求学经历",
+            "note":"我在海边大学读书。","personaScope":"personal","digitalHumanId":owner,
+            "privacyMetadata":{"scope":"generationAllowed"}})
+        with patch.object(DeepSeekEchoAnswerProxy, "request_answer", return_value="海边大学") as model:
+            data = {"userId":owner,"productSessionId":"s","query":"我在哪所大学读书？"}
+            first = self.client.post("/echo/answers", json=data)
+            self.assertEqual(first.status_code, 200, first.text)
+            self.assertIn("海边大学", model.call_args.kwargs["generation_context"])
+            self.store.delete_archive_item(owner, "school")
+            self.client.post("/echo/answers", json=dict(data, query="能再说说吗？"))
+            self.assertEqual(model.call_count, 2)
+            self.assertNotIn("海边大学", str(model.call_args.kwargs["recent_turns"]))
+            self.assertNotIn(data["query"], str(model.call_args.kwargs["recent_turns"]))
+
     def setUp(self) -> None:
         self.store = InMemoryStore()
         self.store_patch = patch.object(main_module, "store", self.store)

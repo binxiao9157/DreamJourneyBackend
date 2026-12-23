@@ -428,6 +428,12 @@ class RouteOwnershipRegistry:
             ),
             _rule(
                 "POST",
+                "/v2/vaults/{vault_id}/memories/{memory_id}/revisions/preview",
+                session,
+                "ownerTruthFormalMemoryRevisionPreview",
+            ),
+            _rule(
+                "POST",
                 "/v2/vaults/{vault_id}/memory-exports/jobs",
                 session,
                 "formalMemoryMarkdownExportCreate",
