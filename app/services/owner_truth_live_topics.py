@@ -4,6 +4,8 @@ The caller persists V5 children, theme revision and publication manifest in
 one UoW. No source text or model response is trusted as a Candidate binding.
 """
 from app.domain.owner_truth.live_topics import LiveThemeConflict, digest, next_theme_revision, supported_atom_catalog
+from app.services.owner_truth_live_recovery import source_turns
+from app.domain.owner_truth.echo_evidence import review_evidence
 
 # A revision can retain members of several earlier snapshots. Check the source
 # of each member before pagination or CAS, not just the latest topic source.
@@ -87,10 +89,13 @@ class PostgresLiveTopicRepository:
                 if recorded_at is not None:
                     payload['sourceCreatedAt']=recorded_at.isoformat()
                 page.append(payload)
-            for payload in page:self._member_details(cur,payload)
+            for payload in page:
+                self._member_details(cur, payload, context, epoch)
             return {'themes':page,'nextCursor':page[-1]['topicId'] if len(rows)>limit else None}
 
-    def _member_details(self,cur,payload):
+    def _member_details(self,cur,payload,context,epoch):
+        evidence = {a["atomId"]: [e["text"] for e in a["evidence"]]
+                    for a in self._catalog_for_revision(cur, payload, context, epoch)}
         ids=[v['candidateId'] for v in payload['members'].values()]
         cur.execute("SELECT id,payload FROM owner_truth.memory_candidates WHERE id=ANY(%s::uuid[])",(ids,))
         candidates={str(row['id']):row['payload'] for row in cur.fetchall()}
@@ -103,7 +108,8 @@ class PostgresLiveTopicRepository:
             primary={'experience':'summary','knowledge':'claim','emotion':'label'}.get(kind)
             text=content.get('statement') or content.get(primary or '')
             if not isinstance(text,str) or not text.strip():raise LiveThemeConflict('themeMemberTextUnavailable')
-            details[atom]=dict(candidateId=binding['candidateId'],statement=text,kind=kind)
+            details[atom]=dict(candidateId=binding['candidateId'],statement=text,kind=kind,
+                               **review_evidence(text, evidence[atom]))
         payload['memberDetails']=details
 
     def related_by_evidence(self, *, context, atom_ids):
@@ -146,6 +152,7 @@ class PostgresLiveTopicRepository:
 
     def _catalog_for_revision(self,cur,payload,context,epoch):
         catalogs=[]
+        turns_by_source = {}
         for aid,binding in payload['members'].items():
             cur.execute("""SELECT a.id,a.memory,a.source_turn_indices,a.state,s.metadata
                 FROM owner_truth.live_memory_atoms a JOIN owner_truth.live_memory_runs run ON run.id=a.run_id
@@ -157,7 +164,10 @@ class PostgresLiveTopicRepository:
                 (binding['sourceId'],binding['candidateId'],aid,context.vault_id,context.owner_subject_id,epoch,binding['proposalHash']))
             row=cur.fetchone()
             if row is None:raise LiveThemeConflict('relatedThemeEvidenceUnavailable')
-            catalogs.extend(supported_atom_catalog(atoms=[row],turns=row['metadata'].get('conversationTurns',[])))
+            source_id = binding['sourceId']
+            if source_id not in turns_by_source:
+                turns_by_source[source_id] = source_turns(cur, row['metadata'], source_id)
+            catalogs.extend(supported_atom_catalog(atoms=[row], turns=turns_by_source[source_id]))
         return catalogs
 
     def formal_targets(self,*,context,revision,atom_ids):
@@ -226,7 +236,7 @@ class PostgresLiveTopicRepository:
                 FOR SHARE OF a""",(list(atom_candidate_ids),snapshot_id,context.owner_subject_id,context.vault_id,authority_epoch))
             atoms={str(row['id']):row for row in cur.fetchall()}
             if set(atoms)!=set(atom_candidate_ids):raise LiveThemeConflict('themeAtomIdentityMismatch')
-            catalog=supported_atom_catalog(atoms=list(atoms.values()),turns=source_row['metadata'].get('conversationTurns',[]))
+            catalog=supported_atom_catalog(atoms=list(atoms.values()),turns=source_turns(cur,source_row['metadata'],source_id))
             retained_catalog=[]
             if retained_members:
                 retained_catalog=[a for a in self._catalog_for_revision(cur,previous,context,authority_epoch) if a['atomId'] in retained_members]
@@ -296,6 +306,13 @@ class PostgresLiveTopicRepository:
                         WHERE v.id=%s AND v.is_current AND m.vault_id=%s AND m.owner_subject_id=%s AND m.authority_epoch=%s''',
                         (target,context.vault_id,context.owner_subject_id,epoch))
                     if cur.fetchone() is None:raise LiveThemeConflict('themeFormalTargetChanged')
+            if current["state"] == "pending":
+                current["reviewRequired"] = [
+                    atom["atomId"] for atom in catalog
+                    if review_evidence(next((atom["content"].get(k) for k in ("claim","summary","label")
+                                             if atom["content"].get(k)), ""),
+                                       [e["text"] for e in atom["evidence"]]).get("requiresIndividualReview")
+                ]
             return current
 
     def prepare_primary_edits(self, *, revision, edits):

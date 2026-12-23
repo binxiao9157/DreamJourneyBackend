@@ -43,7 +43,7 @@ _FOLLOW_UP_REFERENCE = re.compile(
 
 def _is_follow_up_reference(text: str) -> bool:
     compact = re.sub(r"[\s，,。.!！?？]", "", text)
-    return _FOLLOW_UP_REFERENCE.fullmatch(compact) is not None
+    return bool(_FOLLOW_UP_REFERENCE.fullmatch(compact) or re.fullmatch(r"(?:是)?哪一?年[呢呀]?", compact))
 
 
 class OwnerTruthEchoConversationContextError(ValueError):
@@ -121,11 +121,26 @@ def _nonblank(value: Any, *, field: str, maximum: int = 128) -> str:
     return normalized
 
 
-def _turn_text(value: Any, *, field: str) -> str:
+def _turn_text(value: Any, *, field: str, role: str) -> str:
     normalized = " ".join(str(value or "").split())
     if not normalized:
         raise OwnerTruthEchoConversationContextError(f"{field} must be nonblank")
-    return normalized[:OWNER_TRUTH_ECHO_CONVERSATION_MAX_TURN_CHARS]
+    limit = OWNER_TRUTH_ECHO_CONVERSATION_MAX_TURN_CHARS
+    if len(normalized) <= limit:
+        return normalized
+    # Never leave an obsolete year in the prompt when the actual correction
+    # lies past the excerpt. Keep only an unambiguous event and its correction.
+    corrections = re.findall(r"(?:更正|纠正|实际|应该)(?:为|是)?\s*((?:19|20)\d{2}\s*年)", normalized)
+    subject_changes = re.findall(r"不是我[，, ]*是(?:我(?:的)?)?(父亲|母亲|爸爸|妈妈|丈夫|妻子|哥哥|姐姐|儿子|女儿)", normalized)
+    if role == "user" and (corrections or subject_changes):
+        events = set(re.findall(r"毕业|入学|出生|结婚|工作|退休|搬家", normalized))
+        if len(events) > 1:
+            return "这段讲述有多个事件，更正范围需要本人核对。"
+        subject = "不是我，是我" + subject_changes[-1] + "；" if subject_changes else ""
+        when = "为" + corrections[-1] if corrections else ""
+        return "本场用户更正：" + subject + next(iter(events), "时间" if when else "具体事件") + when + "，其余细节待核对。"
+    marker = "【中间省略，需核对原文】"
+    return normalized[:180] + marker + normalized[-(limit - 180 - len(marker)):]
 
 
 def _assert_owner_context(context: OwnerTruthCommandContext) -> None:
@@ -155,7 +170,7 @@ class OwnerTruthEchoConversationTurn:
             "request_id",
             _nonblank(self.request_id, field="text Echo request id"),
         )
-        object.__setattr__(self, "text", _turn_text(self.text, field="text Echo turn text"))
+        object.__setattr__(self, "text", _turn_text(self.text, field="text Echo turn text", role=self.role))
 
     def prompt_contract(self) -> dict[str, str]:
         return {"role": self.role, "text": self.text}
@@ -285,6 +300,8 @@ def _merge_exchange(existing, user, assistant, original, evidence):
             existing = ()
         user = replace(user, text=allowed or "[withheld]", exclusion=action if allowed else "hidden")
         return _bounded_turns((*existing, user))
+    if assistant is None:
+        return _bounded_turns((*existing, user))
     return _bounded_turns((*existing, user, replace(assistant, evidence=tuple(evidence))))
 
 
@@ -363,6 +380,11 @@ class InMemoryOwnerTruthEchoConversationContextRepository:
     def __init__(self) -> None:
         self._lock = RLock()
         self._records: dict[tuple[str, str, str], dict[str, Any]] = {}
+        self._answer_turns = {}
+
+    def lock_turn(self, key, now):
+        from app.services.echo_answer_turns import memory_turn
+        return memory_turn(self._answer_turns, self._lock, key, now)
 
     def read(
         self,
@@ -423,7 +445,7 @@ class InMemoryOwnerTruthEchoConversationContextRepository:
             request_id=request_id,
             role="assistant",
             text=assistant_text,
-        )
+        ) if assistant_text else None
         key = (context.vault_id, context.owner_subject_id, product_session_id)
         with self._lock:
             existing = self.read(context=context, product_session_id=product_session_id)
@@ -461,6 +483,10 @@ class PostgresOwnerTruthEchoConversationContextRepository:
         if connection is None:
             raise ValueError("an active database connection is required")
         self._connection = connection
+
+    def lock_turn(self, key, now):
+        from app.services.echo_answer_turns import postgres_turn
+        return postgres_turn(self._connection, key, now)
 
     def read(
         self,
@@ -530,7 +556,7 @@ class PostgresOwnerTruthEchoConversationContextRepository:
                 request_id=request_id,
                 role="assistant",
                 text=assistant_text,
-            ),
+            ) if assistant_text else None,
         )
         with self._cursor() as cursor:
             # An expired row must not be revived as if it were a current

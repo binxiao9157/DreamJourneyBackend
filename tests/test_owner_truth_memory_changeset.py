@@ -227,6 +227,16 @@ class OwnerTruthMemoryChangeSetTests(unittest.TestCase):
 
         self.assertEqual(result.operation.kind, OwnerTruthMemoryChangeOperationKind.NO_PERSONAL_FACT)
 
+    def test_question_punctuation_and_mixed_owner_reply(self):
+        for text, question in (("我是哪年毕业的", True), ("我最喜欢吃什么", True),
+                               ("我过去特别爱吃糖呢", False), ("我哪年毕业的？想起来了，是2018年", False)):
+            for suffix in ("", "。"):
+                candidate = self._candidate(content=self._content(statement=text + suffix))
+                result = build_memory_changeset(candidate=candidate,current_memories=(),base_memory_revision=0)
+                self.assertEqual(result.operation.kind == OwnerTruthMemoryChangeOperationKind.NO_PERSONAL_FACT, question)
+                if "2018" in text:
+                    self.assertNotIn("哪年", str(result.operation))
+
     def test_explicit_correction_targets_current_version(self) -> None:
         current = self._current(content=self._content(), source_id=str(uuid4()), version=3)
         candidate = self._candidate(

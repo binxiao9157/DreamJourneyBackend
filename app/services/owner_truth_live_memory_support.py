@@ -12,6 +12,7 @@ import re
 from typing import Any, Mapping, Sequence
 
 from app.domain.owner_truth.echo_exclusions import usable_turns
+from app.domain.owner_truth.echo_evidence import declarative_part
 from app.services.owner_truth_live_memory_contract_errors import contract_failure
 
 
@@ -358,11 +359,18 @@ def validate_live_memory_support_with_coverage(
         # supersession. Do not let the filler satisfy the coverage requirement.
         if fact_bearing_indices - controls - remaining - superseded_indices:
             raise _invalid("factWithoutFinalDraft")
-    supported = [
-        dict(memory)
-        for index, memory in enumerate(memories)
-        if memory_reviews[index][0] == "supported" and index not in dropped
-    ]
+    supported = []
+    originals = {t["index"]: t["text"] for t in turns if t["role"] == "user"}
+    for index, memory in enumerate(memories):
+        verdict, supporting = memory_reviews[index]
+        if verdict != "supported" or index in dropped:
+            continue
+        if not any(declarative_part(originals[i]) for i in supporting):
+            if atom_scoped:
+                raise _invalid("factWithoutFinalDraft")
+            controls.update(supporting)
+            continue
+        supported.append(dict(memory))
     assessments = [
         {**item, "speechAct": "conversationControl"} if item["turnIndex"] in controls else dict(item)
         for item in raw_turn_reviews

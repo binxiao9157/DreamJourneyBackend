@@ -20,12 +20,14 @@ from typing import Any, Iterable, Mapping
 from uuid import UUID, uuid5
 
 from .candidate_decisions import OwnerTruthCandidateSnapshot
+from .echo_evidence import declarative_part
 from .contracts import MemoryKind, OwnerTruthContractError, require_nonblank, require_uuid
 from .fact_scope import birth_place, different_scope, fact_scope, place_conflict
 from .ontology import (
     OWNER_TRUTH_SCHEMA_VERSION_V5,
     canonicalize_memory_payload,
     enrich_memory_payload_v5,
+    primary_memory_edit_payload,
     reextract_owner_corrected_memory_payload,
     merge_owner_facet_edits,
     validate_memory_payload,
@@ -39,9 +41,6 @@ OWNER_TRUTH_MEMORY_CHANGESET_PROPOSAL_SCHEMA_VERSION = (
 _CHANGESET_NAMESPACE = UUID("a2d76eb8-9aeb-4b08-920e-d424033ed05d")
 _PROPOSAL_NAMESPACE = UUID("47a18232-ca03-4b99-b567-a9ce7a55b8cf")
 _WHITESPACE = re.compile(r"\s+")
-_PERSONAL_QUESTION = re.compile(
-    r"(?:吗|么|呢|是不是|是否|能否|请问|告诉我|想知道|什么)$|[?？]$"
-)
 _TIME_DATE = re.compile(r"(?<!\d)(?P<year>\d{4})(?:-(?P<month>\d{1,2})(?:-(?P<day>\d{1,2}))?)?(?!\d)")
 _UNKNOWN_TIME_VALUES = frozenset({"", "unknown", "未知", "不详", "none", "null"})
 _STRENGTH_NEUTRALISER = re.compile(r"(?:最喜欢|最爱|最钟爱|非常喜欢|特别喜欢|很喜欢)")
@@ -604,7 +603,7 @@ def _is_personal_question(content: Mapping[str, Any]) -> bool:
     statement = _visible_text(content.get("statement"))
     if not statement:
         return True
-    return bool(_PERSONAL_QUESTION.search(statement))
+    return not declarative_part(statement)
 
 
 @dataclass(frozen=True)
@@ -1097,6 +1096,12 @@ def build_memory_changeset(
         content=candidate.content,
         schema_version=candidate.content_schema_version,
     )
+    statement = candidate_content.get("statement", "")
+    fact = declarative_part(statement)
+    if fact and fact != statement:
+        changes = primary_memory_edit_payload(kind=candidate.memory_kind, source_payload=candidate_content, text=fact)
+        candidate_content = reextract_owner_corrected_memory_payload(
+            kind=candidate.memory_kind, source_payload=candidate_content, corrected_payload=changes)
     current = tuple(current_memories)
     for item in current:
         if not isinstance(item, OwnerTruthCurrentFormalMemory):
@@ -1132,7 +1137,7 @@ def build_memory_changeset(
         ),
         None,
     )
-    if target_by_version is not None:
+    if target_by_version is not None and not _is_personal_question(candidate_content):
         operation = _operation(
             kind=OwnerTruthMemoryChangeOperationKind.CORRECT,
             candidate=candidate,

@@ -107,7 +107,12 @@ class PublicLookupTests(unittest.TestCase):
         turns=[{'role':'user','text':'今天天气怎么样？'}, {'role':'assistant','text':'请问哪个城市？'}]
         self.assertEqual(public_search_question('杭州',turns),'杭州今天天气怎么样')
         self.assertEqual(public_search_question('我在杭州',turns),'杭州今天天气怎么样')
+        self.assertEqual(public_search_question('杭州', turns[:1]), '杭州')
+        self.assertEqual(public_search_question('杭州', [turns[0], {'role':'assistant','text':'查询失败。'}]), '杭州')
+        self.assertEqual(public_search_question('杭州', turns+[{'role':'user','text':'换个话题'}]), '杭州')
         self.assertEqual(public_search_question('爸爸家',turns),'爸爸家')
+        for text in ("不查了", "换个话题", "我有点难过", "今天很开心", "张三", "别查了，杭州天气"):
+            self.assertIsNone(public_query(public_search_question(text,turns)))
         self.assertEqual(public_search_question('杭州',[{'role':'assistant','text':'今天天气怎么样'}]),'杭州')
         self.assertFalse(public_query('爸爸家附近有哪些餐厅').location)
         self.assertEqual(public_query('石家庄今天天气怎么样').location,'石家庄')

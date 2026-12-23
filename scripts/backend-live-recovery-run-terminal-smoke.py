@@ -104,6 +104,53 @@ worker=None
 try:
     owner,headers,auth=h.FORMAL.login(client,phone='13900000432');headers['X-DreamJourney-QA-Owner-Truth']='1';vault='local-relations'
     with psycopg.connect(DSN) as c:c.execute('INSERT INTO owner_truth.vaults(vault_id,owner_subject_id) VALUES(%s,%s)',(vault,owner))
+    # Same personal request over two HTTP connections, with the model deliberately stalled.
+    from unittest.mock import patch
+    with psycopg.connect(DSN) as c:
+        c.execute('INSERT INTO owner_truth.vaults(vault_id,owner_subject_id) VALUES(%s,%s) ON CONFLICT DO NOTHING',(owner,owner))
+    entered,release=threading.Event(),threading.Event()
+    def answer(**kwargs):
+        assert store._current_uow.get() is None, 'provider held a database connection'
+        entered.set()
+        assert release.wait(8)
+        return '已显示的回答。'
+    scope=dict(userId=owner,productSessionId='personal-live',clientTurnId='first')
+    question=dict(scope,query='聊聊书法吧',deliveryChannel='text')
+    with patch.object(main.DeepSeekEchoAnswerProxy,'request_answer',side_effect=answer) as proxy, ThreadPoolExecutor() as pool:
+        first=pool.submit(client.post,'/echo/answers',headers=headers,json=question)
+        try:
+            assert entered.wait(4), first.result().text if first.done() else 'model never called'
+            for route,payload in [('/echo/answers',question),('/echo/answers/status',scope)]:
+                check=client.post(route,headers=headers,json=payload)
+                assert check.status_code==202 and check.json()['status']=='processing',check.text
+        finally:
+            release.set()
+        response=first.result()
+        assert response.status_code==200,response.text
+        aid=response.json()['answer']['answerId']
+        for _ in range(2):
+            ack=client.post('/echo/answers/delivery',headers=headers,json=dict(scope,answerId=aid,channel='text',state='displayed'))
+            assert ack.status_code==200 and ack.json()['conversationContext']['revision']==1,ack.text
+        replay=client.post('/echo/answers',headers=headers,json=question)
+        assert replay.json()['answer']['answerId']==aid and not replay.json()['shouldPlay'] and proxy.call_count==1
+        live = dict(scope, clientTurnId='second')
+        spoken = client.post('/echo/answers', headers=headers,
+                             json=dict(live, query='接着说书法吧', deliveryChannel='live')).json()
+        assert spoken['shouldPlay'] and proxy.call_count == 2
+        receipt = dict(live, answerId=spoken['answer']['answerId'], channel='live', playbackAttemptId='try-one')
+        for state, segments, revision in [('started', [], 1), ('completed', [0], 2), ('completed', [0], 2)]:
+            ack = client.post('/echo/answers/delivery', headers=headers,
+                              json=dict(receipt, state=state, playedSegments=segments))
+            assert ack.status_code == 200 and ack.json()['conversationContext']['revision'] == revision, ack.text
+        assert not client.post('/echo/answers/status', headers=headers, json=live).json()['shouldPlay']
+    with psycopg.connect(DSN) as c:
+        c.execute("UPDATE owner_truth.echo_answer_turns SET expires_at=NOW() WHERE vault_id=%s",(owner,))
+    assert client.post('/echo/answers/status',headers=headers,json=scope).status_code==409
+    with psycopg.connect(DSN) as c:
+        assert c.execute("""SELECT count(*),count(body),count(request_hash) FROM owner_truth.echo_answer_turns
+                            WHERE vault_id=%s AND state='expired'""", (owner,)).fetchone() == (2, 0, 2)
+    results['echo-turns']=dict(concurrent=True,connectionReleased=True,deliveredOnce=True,expiredReplayDenied=True,
+                               expiredBodiesRemoved=True)
     capture=OwnerTruthCommandAuthorizationCapture(feature='ownerTruthCandidateReview',policy_version='local-test',policy_revision=1,
         emergency_revision=0,account_generation_hash='a'*64,decision_id_hash='b'*64,audience='authenticated',cohort='internal',client_build=1,
         expires_at=(datetime.now(timezone.utc)+timedelta(minutes=20)).isoformat())
@@ -115,7 +162,8 @@ try:
         active.clear();active.update(target=target,relation=relation,omit_intent=name=='ambiguous-omit_intent',deny_intent=name=='ambiguous-deny_intent')
         texts=text if isinstance(text,list) else [text]
         turns=[t for i,value in enumerate(texts) for t in (dict(index=2*i+1,role='user',text=value),dict(index=2*i+2,role='assistant',text='我听到了。'))]
-        active['handler']=h.controlled_extractor(settings,turns=turns,memories=[] if question_only else [_typed_memory(value,[2*i+1]) for i,value in enumerate(texts)],store=store,expose_handler=True)[0]
+        claims = ['我于2019年毕业于乙大学。'] if name == 'evidence-conflict' else texts
+        active['handler']=h.controlled_extractor(settings,turns=turns,memories=[] if question_only else [_typed_memory(value,[2*i+1]) for i,value in enumerate(claims)],store=store,expose_handler=True)[0]
         r=client.post(base,headers=headers,json=dict(commandId=name,threadId=tid,sessionId=sid,entryMode='live',productSessionId=name,recoveryProtocol='live-recovery-v1'));assert r.status_code==201,r.text
         receipt=r.json()['receipt']
         status = client.get(base+'/'+sid+'/live-delivery-status', headers=headers, params={'productSessionId':name})
@@ -291,6 +339,42 @@ try:
     results['no-facts']=dict(noChangeSettlesRun=True)
     _,row=scene('empty-scene',[],expected='noChange')
     results['empty-scene']=dict(noOwnerSource=True,noChangeSettlesRun=True)
+    from unittest.mock import patch
+    with patch('app.services.owner_truth_live_recovery._MAX_SOURCE_TURN_CHARS', 14):
+        cards,row=scene('split-check',['我在苏州上小学。','我在桂林学陶艺。'])
+    with psycopg.connect(DSN) as c:
+        meta=c.execute('SELECT metadata FROM owner_truth.sources WHERE id=%s',(row[2],)).fetchone()[0]
+    assert 'conversationTurns' not in meta and len(meta['liveSegments'])==2
+    assert row[1]['segments']==meta['liveSegments']
+    from app.services.owner_truth_live_recovery import LiveRecoveryConflict, source_turns
+    with psycopg.connect(DSN, row_factory=psycopg.rows.dict_row) as c, c.cursor() as cur:
+        for broken in (meta['liveSegments'][:1], list(reversed(meta['liveSegments']))):
+            try:
+                source_turns(cur, dict(meta, liveSegments=broken), row[2])
+            except LiveRecoveryConflict:
+                pass
+            else:
+                raise AssertionError('accepted an incomplete or reordered segment manifest')
+        assert [t['text'] for t in source_turns(cur, meta, row[2]) if t['role'] == 'user'] == [
+            '我在苏州上小学。', '我在桂林学陶艺。']
+    split_cards=[card for card in cards if any(str(b['sourceId'])==str(row[2]) for b in card['members'].values())]
+    assert sum(len(card['memberDetails']) for card in split_cards)==2
+    for card in split_cards: confirm(card)
+    results['split-check']=dict(segments=2,confirmed=True)
+    original = '我于2016年毕业于甲大学。'
+    cards, row = scene('evidence-conflict', original)
+    card = next(c for c in cards if any(str(b['sourceId']) == str(row[2]) for b in c['members'].values()))
+    atom, detail = next(iter(card['memberDetails'].items()))
+    assert detail['requiresIndividualReview'] and detail['evidenceText'] == original, detail
+    path = f"/v2/vaults/{vault}/live-memory-themes/{card['topicId']}/preview"
+    request = dict(commandId=str(uuid.uuid4()), version=card['version'], proposalHash=card['proposalHash'], action='accept')
+    for reviews in ({}, {atom: 'stale'}):
+        rejected = client.post(path, headers=headers, json=dict(request, reviewedAtoms=reviews))
+        assert rejected.status_code == 409, rejected.text
+    preview = client.post(path, headers=headers, json=dict(request, reviewedAtoms={atom:card['members'][atom]['proposalHash']}))
+    assert preview.status_code == 200, preview.text
+    confirm(card, action='reject')
+    results['evidence-conflict'] = dict(bulkBlocked=True, explicitReview=True, rejectionAllowed=True)
     result=dict(database=DB,status='LOCAL_PG_PASS',scope='real local HTTP API + production Worker runtime + isolated PostgreSQL; controlled model HTTP; logical timestamps, not physical minutes',results=results,modelRequests=len(model_requests))
     (OUTPUT/'pg-result.json').write_text(json.dumps(result,ensure_ascii=False,indent=2))
     print(json.dumps(result,ensure_ascii=False,indent=2))

@@ -525,7 +525,11 @@ class PostgresOwnerTruthSourceTargetAdmissionRepository:
                       AND r.authority_epoch=%s FOR SHARE OF r""",
                     (source_id, intent.target.vault_id, intent.target.owner_subject_id, intent.target.authority_epoch))
                 session = cursor.fetchone()
-                turns = (source_row.get("metadata") or {}).get("conversationTurns", [])
+                from app.services.owner_truth_live_recovery import LiveRecoveryConflict, source_turns
+                try:
+                    turns = source_turns(cursor, source_row.get("metadata") or {}, source_id)
+                except LiveRecoveryConflict:
+                    return _blocked(intent, "sourceCandidateExtractionDisabled")
                 if session is None or any(str(t["index"]) in (session["excluded"] or {})
                                           for t in turns if t["role"] == "user"):
                     return _blocked(intent, "sourceCandidateExtractionDisabled")

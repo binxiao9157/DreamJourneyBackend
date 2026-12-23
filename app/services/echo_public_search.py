@@ -40,10 +40,17 @@ class PublicQuery:
         return f'{self.location} 附近 {self.category}'
 
 
+_CANCEL_SEARCH = re.compile(r"不查|别查|取消|换个?话题|不想(?:再)?聊|算了|不需要了|难过|伤心|不开心")
+_LOCATION_REPLY = re.compile(
+    r"北京|上海|广州|深圳|杭州|苏州|成都|重庆|南京|天津|武汉|长沙|西安|厦门|青岛|宁波|"
+    r"石家庄|香港|澳门|台北|西湖|[\u4e00-\u9fff]{1,9}(?:市|县|区|镇|公园|广场|机场|车站|景区)"
+)
+
+
 def public_query(query: str) -> PublicQuery | None:
     """Only extract a whole public clause; never send the original conversation."""
     text = str(query or '').strip()
-    if len(text) > 2000:
+    if len(text) > 2000 or _CANCEL_SEARCH.search(text):
         return None
     parts = re.split(r'[，,。；;！!？?\n]', text)
     for part in reversed(parts):
@@ -68,6 +75,9 @@ def public_query(query: str) -> PublicQuery | None:
 
 
 
+LOCATION_PROMPT = "请告诉我想查询的城市或具体地标，我再帮你查天气或附近店铺。"
+
+
 def public_search_question(query: str, recent_turns: list) -> str:
     """Resolve only a location reply to the immediately preceding public request.
 
@@ -77,11 +87,17 @@ def public_search_question(query: str, recent_turns: list) -> str:
         return query
     location = query.strip().strip('。！？!?')
     location = re.sub(r'^(?:我在|在|是)', '', location).strip()
-    if not re.fullmatch(r'[\u4e00-\u9fffA-Za-z·]{2,30}', location):
+    if not _LOCATION_REPLY.fullmatch(location) or _CANCEL_SEARCH.search(query):
         return query
-    previous = next((t.get('text', '') for t in reversed(recent_turns)
-                     if isinstance(t, dict) and t.get('role') == 'user'), '')
-    pending = public_query(previous)
+    # A user-only turn also represents an interrupted or undelivered reply.
+    if len(recent_turns) < 2:
+        return query
+    previous, reply = recent_turns[-2:]
+    if (not isinstance(previous, dict) or previous.get("role") != "user"
+            or not isinstance(reply, dict) or reply.get("role") != "assistant"
+            or reply.get("text") not in (LOCATION_PROMPT, "请问哪个城市？")):
+        return query
+    pending = public_query(previous.get("text", ""))
     if pending is None or pending.location or pending.kind not in ('weather', 'places'):
         return query
     candidate = (location + pending.period + '天气怎么样' if pending.kind == 'weather'

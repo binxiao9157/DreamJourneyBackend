@@ -3173,12 +3173,12 @@ class DeepSeekEchoAnswerProxy:
             "我的记忆",
             "我的经历",
             "我的故事",
-            "我小时候",
-            "我以前",
-            "我当年",
-            "我曾经",
         )
         if any(cue in normalized for cue in direct_memory_cues):
+            return True
+        if not re.search(r"[?？]|哪|谁|什么|几[岁年月日]|多少|怎么|是否|是不是|吗|记得|告诉我|帮我回忆", normalized):
+            return False
+        if re.match(r"我(?:小时候|以前|当年|曾经|父亲|母亲|爸爸|妈妈|爱人|孩子)", normalized):
             return True
         if re.search(r"我(?:是)?哪(?:一)?年.{0,12}(?:毕业|入学)", normalized):
             return True

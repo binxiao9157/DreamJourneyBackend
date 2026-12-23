@@ -217,6 +217,8 @@ class CreateTextSourceCommand:
                 "CreateTextSourceCommand supports text, conversation, or import sources"
             )
         object.__setattr__(self, "source_kind", source_kind)
+        if "liveSegments" in normalized_metadata and not self.trusted_live_capacity:
+            raise OwnerTruthContractError("Live segments require a server snapshot")
         if self.trusted_live_capacity:
             if (
                 source_kind is not SourceKind.CONVERSATION
@@ -241,7 +243,24 @@ class CreateTextSourceCommand:
             if len(normalized_text) > 100_000:
                 raise OwnerTruthContractError("Live user source text exceeds maximum length")
             turns = normalized_metadata.get("conversationTurns")
-            if not isinstance(turns, list) or not turns:
+            if "liveSegments" in normalized_metadata:
+                parts = normalized_metadata["liveSegments"]
+                if (normalized_metadata.get("origin") != "liveRecoverySnapshot"
+                        or "conversationTurns" in normalized_metadata
+                        or not isinstance(parts, list) or len(parts) < 2
+                        or normalized_text != "live-snapshot:" + _sha256(_canonical_json(parts))):
+                    raise OwnerTruthContractError("invalid Live segment manifest")
+                previous = 0
+                for ordinal, part in enumerate(parts):
+                    if (not isinstance(part, dict) or part.get("ordinal") != ordinal
+                            or any(type(part.get(k)) is not int for k in ("first", "last", "count"))
+                            or not previous < part["first"] <= part["last"]
+                            or not 0 < part["count"] <= part["last"] - part["first"] + 1
+                            or len(str(part.get("digest"))) != 64):
+                        raise OwnerTruthContractError("invalid Live segment reference")
+                    previous = part["last"]
+                turns = []
+            elif not isinstance(turns, list) or not turns:
                 raise OwnerTruthContractError("Live source requires conversation turns")
             total_turn_characters = 0
             for turn in turns:

@@ -601,5 +601,7 @@ class RecoveryThemeAssembler:
             endPositionKnown=metadata['endPositionKnown'],omittedAtomIds=list(omitted),blockedThemes=list(blocked),
             atomIds=sorted(accepted),themeCount=len(themes),failedTurnIndices=sorted(failed & expected),
             completeness=('partial' if failed or omitted or blocked else metadata['completeness']))
+        if metadata.get("liveSegments"):
+            manifest["segments"] = metadata["liveSegments"]
         manifest['hash']=digest(manifest)
         return RecoveryThemeAssembly(command,themes,tuple(str(a['id']) for a in selected),manifest,tuple(catalog),relations)

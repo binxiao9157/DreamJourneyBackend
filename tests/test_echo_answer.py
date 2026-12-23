@@ -314,6 +314,12 @@ class EchoAnswerAPITests(unittest.TestCase):
                     ],
                 },
             )
+            receipt = self.client.post("/echo/answers/delivery", json={
+                "userId": user_id, "productSessionId": "server-context-session",
+                "clientTurnId": "server-context-turn-1", "channel": "text", "state": "displayed",
+                "answerId": first.json()["answer"]["answerId"],
+            })
+            self.assertEqual(receipt.status_code, 200, receipt.text)
             second = self.client.post(
                 "/echo/answers",
                 json={
@@ -339,7 +345,7 @@ class EchoAnswerAPITests(unittest.TestCase):
         )
         conversation_context = second.json()["answer"]["conversationContext"]
         self.assertEqual(conversation_context["source"], "server")
-        self.assertEqual(conversation_context["turnCount"], 4)
+        self.assertEqual(conversation_context["turnCount"], 2)
 
     def test_general_answer_without_memory_is_not_a_memory_gap(self) -> None:
         user_id = "echo_answer_general_question"

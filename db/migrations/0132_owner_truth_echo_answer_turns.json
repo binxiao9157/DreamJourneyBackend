@@ -1,0 +1,8 @@
+{
+  "version":"0132","name":"owner_truth_echo_answer_turns","phase":"expand","compatibility":"additive",
+  "summary":"Owner-scoped, expiring personal Echo generation and delivery receipts.",
+  "operations":["create short-lived Echo turn ledger and expiry indexes"],
+  "rollback":"Stop receipt-aware clients before reverting the API. Keep expiry cleanup active.",
+  "production":{"requiresExplicitApproval":true,"requiresDryRun":true,"requiresBackup":true,
+    "requiresPostgresIntegrationEvidence":true,"rewritesUserFacts":false,"invalidatesDerivedProjections":false}
+}

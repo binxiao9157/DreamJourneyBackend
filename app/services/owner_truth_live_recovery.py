@@ -48,6 +48,104 @@ def _hash(value: Any) -> str:
     return sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
 
 
+_MAX_SOURCE_TURN_CHARS = 200_000
+
+
+def snapshot_envelope(turns, metadata):
+    """Keep the ordinary inline wire format. Oversize sources point at immutable ledger ranges."""
+    from app.domain.owner_truth.source_commands import _canonical_json
+    if not any(t["role"] == "user" and t["text"].strip() for t in turns):
+        raise LiveRecoveryConflict("snapshotHasNoOwnerText")
+    envelope_bytes = len(_canonical_json({"text":"", "metadata":dict(metadata, conversationTurns=[])}).encode())
+    segments, group = [], []
+    owner_size = total = encoded = owner_count = 0
+
+    def reference():
+        ordinal = len(segments)
+        return dict(ordinal=ordinal, first=group[0]["index"], last=group[-1]["index"], count=len(group),
+                    digest=_hash([metadata["snapshotHash"], metadata["snapshotRevision"], ordinal, group]))
+
+    for turn in turns:
+        text = turn["text"]
+        if len(text) > 20_000:
+            raise LiveRecoveryConflict("snapshotMessageTooLarge")
+        owner = turn["role"] == "user"
+        size = len(_canonical_json(turn).encode())
+        if owner:
+            size += len(json.dumps(text, ensure_ascii=False).encode()) - 2
+        if group and (owner_size + (len(text) + bool(owner_count) if owner else 0) > 100_000
+                      or total + len(text) > _MAX_SOURCE_TURN_CHARS
+                      or envelope_bytes + encoded + size + 1 + (2 if owner and owner_count else 0) > 2*1024*1024):
+            segments.append(reference())
+            group = []
+            owner_size = total = encoded = owner_count = 0
+        encoded += size + bool(group) + (2 if owner and owner_count else 0)
+        if owner:
+            owner_size += len(text) + bool(owner_count)
+            owner_count += 1
+        total += len(text)
+        group.append(turn)
+    if not segments:
+        return "\n".join(t["text"] for t in turns if t["role"] == "user"), dict(metadata, conversationTurns=turns)
+    segments.append(reference())
+    return "live-snapshot:" + _hash(segments), dict(metadata, liveSegments=segments)
+
+
+def _read_turns(cur, session, identities, coordinates):
+    cur.execute("""SELECT id,author,content_payload,client_sequence_number
+        FROM owner_truth.conversation_messages
+        WHERE id=ANY(%s::uuid[]) AND session_id=%s AND vault_id=%s
+          AND owner_subject_id=%s AND authority_epoch=%s""",
+        ([item["messageId"] for item in identities.values()], session, coordinates["vaultId"],
+         coordinates["ownerId"], coordinates["authorityEpoch"]))
+    messages = {str(item["id"]):item for item in cur.fetchall()}
+    turns = []
+    for key, identity in sorted(identities.items(), key=lambda pair:int(pair[0])):
+        message = messages.get(identity["messageId"])
+        if (message is None or int(message["client_sequence_number"]) != int(key)
+                or str(message["author"]) != identity["role"]
+                or sha256(message["content_payload"]["text"].encode()).hexdigest() != identity["contentHash"]):
+            raise LiveRecoveryConflict("snapshotMessageIdentityMismatch")
+        turns.append(dict(index=int(key), messageId=str(message["id"]),
+            role="user" if identity["role"] == "owner" else "assistant",
+            text=message["content_payload"]["text"], captureMode="live", contentHash=identity["contentHash"]))
+    if coordinates.get("ownerEdits"):
+        turns = filter_turns(turns, coordinates["ownerEdits"], coordinates["excludedTurns"])
+        for turn in turns:
+            turn["contentHash"] = sha256(turn["text"].encode()).hexdigest()
+    return turns
+
+
+def source_turns(cur, metadata, source_id):
+    """Rehydrate only a server-bound snapshot, under the same authority as the active source."""
+    if "liveSegments" not in metadata:
+        return metadata.get("conversationTurns", [])
+    cur.execute("""SELECT p.snapshot,r.coordinates,s.content_payload->>'text' AS manifest
+        FROM owner_truth.live_recovery_snapshots p
+        JOIN owner_truth.live_recovery_sessions r ON r.session_id=p.session_id
+        JOIN owner_truth.sources s ON s.id=p.source_id
+        JOIN owner_truth.vaults v ON v.vault_id=r.vault_id
+        WHERE p.id=%s AND p.source_id=%s AND r.session_id=%s AND p.revision=%s AND p.snapshot_hash=%s
+          AND s.state='active' AND s.vault_id=v.vault_id AND s.authority_epoch=v.authority_epoch
+          AND v.status='active' AND v.owner_subject_id=s.owner_subject_id
+          AND r.owner_subject_id=s.owner_subject_id AND r.authority_epoch=s.authority_epoch
+          AND r.publication_authorization IS NOT NULL FOR SHARE OF r,s,v""",
+        (metadata["snapshotId"], source_id, metadata["sessionId"], metadata["snapshotRevision"],metadata["snapshotHash"]))
+    row = cur.fetchone()
+    if not row or row["manifest"] != "live-snapshot:" + _hash(metadata["liveSegments"]):
+        raise LiveRecoveryConflict("snapshotSourceMismatch")
+    messages, coordinates = row["snapshot"]["messages"], row["coordinates"]
+    turns = []
+    for ordinal, part in enumerate(metadata["liveSegments"]):
+        ids = {k:v for k,v in messages.items() if part["first"] <= int(k) <= part["last"]}
+        chunk = _read_turns(cur, metadata["sessionId"], ids, coordinates)
+        if (part["ordinal"] != ordinal or len(chunk) != part["count"]
+                or _hash([metadata["snapshotHash"],metadata["snapshotRevision"],ordinal,chunk]) != part["digest"]):
+            raise LiveRecoveryConflict("snapshotSegmentChanged")
+        turns.extend(chunk)
+    return turns
+
+
 def ranges(values: Sequence[int]) -> list[list[int]]:
     result: list[list[int]] = []
     for value in sorted(set(values)):
@@ -423,32 +521,10 @@ class PostgresLiveRecoveryRepository:
             authorization=row['publication_authorization']
             if not authorization or authorization.get('feature')!='ownerTruthCandidateReview':
                 raise LiveRecoveryConflict('candidatePublicationAuthorizationRequired')
-            snap=row['snapshot']; turns=[]
-            cur.execute("""SELECT id,author,content_payload,client_sequence_number
-                FROM owner_truth.conversation_messages
-                WHERE id=ANY(%s::uuid[]) AND session_id=%s AND vault_id=%s
-                  AND owner_subject_id=%s AND authority_epoch=%s""",
-                ([item['messageId'] for item in snap['messages'].values()],record['sessionId'],
-                 context.vault_id,context.owner_subject_id,authority_epoch))
-            messages={str(item['id']):item for item in cur.fetchall()}
-            for key,identity in sorted(snap['messages'].items(),key=lambda pair:int(pair[0])):
-                message=messages.get(identity['messageId'])
-                if (message is None or int(message['client_sequence_number'])!=int(key)
-                    or str(message['author'])!=identity['role']
-                    or sha256(message['content_payload']['text'].encode()).hexdigest()!=identity['contentHash']):
-                    raise LiveRecoveryConflict('snapshotMessageIdentityMismatch')
-                turns.append(dict(index=int(key),messageId=str(message['id']),
-                    role='user' if identity['role']=='owner' else 'assistant',
-                    text=message['content_payload']['text'],captureMode='live',contentHash=identity['contentHash']))
-            if record.get("ownerEdits"):
-                turns = filter_turns(turns, record["ownerEdits"], record["excludedTurns"])
-            else:
+            snap=row['snapshot']
+            turns = _read_turns(cur, record['sessionId'], snap['messages'], record)
+            if not record.get("ownerEdits"):
                 turns = usable_turns(turns, for_memory=True)
-            for turn in turns:
-                turn["contentHash"] = sha256(turn["text"].encode()).hexdigest()
-            owner_text='\n'.join(turn['text'] for turn in turns if turn['role']=='user')
-            if not owner_text.strip():
-                raise LiveRecoveryConflict('snapshotHasNoOwnerText')
             source_id=str(uuid5(_NAMESPACE,'source:'+str(snapshot_id)))
             metadata=dict(origin='liveRecoverySnapshot',recoveryProtocol=PROTOCOL,
                 captureMode='live',sourcePolicy='userEvidenceOnly',sessionId=record['sessionId'],
@@ -457,8 +533,8 @@ class PostgresLiveRecoveryRepository:
                 snapshotRevision=snap['revision'],snapshotHash=snap['hash'],
                 endPositionKnown=snap['endPositionKnown'],finalSequence=snap['finalSequence'],
                 receivedRanges=snap['receivedRanges'],missingRanges=snap['missingRanges'],
-                conversationTurns=turns,
                 completeness=('receivedComplete' if snap['endPositionKnown'] and not snap['missingRanges'] else 'partial'))
+            owner_text, metadata = snapshot_envelope(turns, metadata)
             return CreateTextSourceCommand(command_id='live-recovery-source:'+str(snapshot_id),
                 source_id=source_id,expected_version=0,text=owner_text,metadata=metadata,
                 source_kind=SourceKind.CONVERSATION,expected_authority_epoch=authority_epoch,

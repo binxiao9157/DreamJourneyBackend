@@ -7,6 +7,32 @@ from app.services.owner_truth_live_recovery import (
 )
 
 class LiveRecoveryTests(unittest.TestCase):
+    def test_snapshot_envelope_counts_newlines_and_binds_every_segment(self):
+        from app.services.owner_truth_live_recovery import snapshot_envelope
+        def turn(i, text, role="user"):
+            return dict(index=i, role=role, text=text, contentHash=sha256(text.encode()).hexdigest())
+        metadata = {"snapshotId":"s", "snapshotRevision":3, "snapshotHash":"a"*64}
+        turns = [turn(i+1, "原"*20000) for i in range(4)]
+        for size in (19995,19996,19997):
+            text, data = snapshot_envelope(turns+[turn(5,"尾"*size)], metadata)
+            self.assertEqual("liveSegments" in data, size > 19996)
+            if size <= 19996:
+                self.assertEqual(len(text), 80004+size)
+        long = [turn(i+1, "人"*500) for i in range(199)] + [turn(200,"末"*490+"更正为2017年毕业。")]
+        text, data = snapshot_envelope(long, metadata)
+        self.assertNotIn("末", str(data))
+        self.assertEqual(data["liveSegments"][-1]["last"], 200)
+        self.assertEqual(sum(s["count"] for s in data["liveSegments"]), 200)
+        self.assertEqual(snapshot_envelope(long, metadata), (text, data))
+        other = snapshot_envelope(long[:-1]+[turn(200,"末"*490+"更正为2019年毕业。")], metadata)[1]
+        self.assertEqual(data["liveSegments"][0], other["liveSegments"][0])
+        self.assertNotEqual(data["liveSegments"][-1], other["liveSegments"][-1])
+        assistants = [turn(i, "字"*20000, "assistant") for i in range(2,11)]
+        self.assertNotIn("liveSegments", snapshot_envelope(turns[:1]+assistants, metadata)[1])
+        self.assertIn("liveSegments", snapshot_envelope(turns[:1]+assistants+[turn(11,"字","assistant")], metadata)[1])
+        with self.assertRaises(LiveRecoveryConflict):
+            snapshot_envelope([turn(1, "原"*20001)], metadata)
+
     def setUp(self):
         self.now = datetime(2026,9,29,tzinfo=timezone.utc)
         self.record = enroll(session_id='session',owner_id='owner',vault_id='vault',

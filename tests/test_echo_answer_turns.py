@@ -1,0 +1,226 @@
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+import unittest
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+from app import main
+from app.services.in_memory_store import InMemoryStore
+
+
+class EchoTurnTests(unittest.TestCase):
+    def setUp(self):
+        self.store = InMemoryStore()
+        self.client = TestClient(main.app)
+        self.addCleanup(self.client.close)
+        self.scope = dict(userId="owner-A", productSessionId="one")
+        self.enterContext(patch.object(main, "store", self.store))
+        self.model = self.enterContext(patch.object(
+            main.DeepSeekEchoAnswerProxy, "request_answer", return_value="第一句。没播完的尾句。"
+        ))
+
+    def post(self, turn, action="", **fields):
+        return self.client.post("/echo/answers" + action,
+            json={**self.scope, "clientTurnId": turn, **fields})
+
+    def ask(self, turn, text="说个故事", channel="text", **fields):
+        return self.post(turn, query=text, deliveryChannel=channel, **fields)
+
+    def deliver(self, turn, answer, **fields):
+        return self.post(turn, "/delivery", answerId=answer["answerId"],
+            **{"channel":"text", "state":"displayed", **fields})
+
+    def test_cancel_never_retrieves_or_searches_and_correction_survives(self):
+        from dataclasses import replace
+        with patch.object(main, "settings", replace(main.settings, echo_public_search_enabled=True)), \
+             patch.object(main.PublicSearchService, "lookup") as lookup:
+            with patch.object(main, "_build_authorized_echo_context") as build:
+                answer = self.ask("stop", "不想再聊毕业这件事了").json()["answer"]
+                self.assertEqual(answer["provider"], "owner-conversation-policy")
+                build.assert_not_called()
+            self.deliver("stop", answer)
+            text = "原以为2016年毕业" + "字"*506 + "更正为2017年。"
+            text = text.ljust(526, "呀")
+            self.deliver("long", self.ask("long", text).json()["answer"])
+            self.ask("follow", "哪年？")
+            history = self.model.call_args.kwargs["recent_turns"]
+            self.assertIn("2017", history[0]["text"])
+            self.assertNotIn("2016", history[0]["text"])
+            lookup.assert_not_called()
+
+    def test_public_location_is_only_resolved_for_immediate_follow_up(self):
+        from dataclasses import replace
+        with patch.object(main, "settings", replace(main.settings, echo_public_search_enabled=True)), \
+             patch.object(main.PublicSearchService, "lookup", return_value=main.PublicSearchResult("locationRequired")) as lookup:
+            for index, pause in enumerate((None, "不查了", "换个话题", "我有点难过")):
+                self.scope["productSessionId"] = f"weather-{index}"
+                self.deliver("weather", self.ask("weather", "今天天气怎么样").json()["answer"])
+                lookup.reset_mock()
+                if pause:
+                    self.deliver("pause", self.ask("pause", pause).json()["answer"])
+                self.ask("place", "我在杭州")
+                if pause:
+                    lookup.assert_not_called()
+                else:
+                    lookup.assert_called_once_with("杭州今天天气怎么样")
+
+    def test_unplayed_weather_prompt_does_not_request_location(self):
+        from dataclasses import replace
+        with patch.object(main, "settings", replace(main.settings, echo_public_search_enabled=True)), \
+             patch.object(main.PublicSearchService, "lookup", return_value=main.PublicSearchResult("locationRequired")) as lookup:
+            self.ask("ask", "今天天气怎么样", "live")
+            lookup.reset_mock()
+            self.ask("reply", "杭州")
+            lookup.assert_not_called()
+
+    def test_owner_change_and_year_corrections_are_scoped_before_truncation(self):
+        text = "我2016年毕业" + "字" * 495 + "更正为2017年。不是我，是我父亲。更正为2018年。"
+        self.deliver("owner", self.ask("owner", text).json()["answer"])
+        self.ask("which", "那是哪一年？")
+        cue = self.model.call_args.kwargs["recent_turns"][0]["text"]
+        self.assertIn("父亲", cue)
+        self.assertIn("2018年", cue)
+        self.assertNotIn("2017", cue)
+        self.assertNotIn("2016", cue)
+
+    def test_validation_precedes_generation_and_late_answer_cannot_play(self):
+        for invalid in (" \n", "字" * 2001):
+            self.assertEqual(self.ask("a", invalid).status_code, 400)
+        self.assertEqual(self.ask(" ", "正常提问").status_code, 400)
+        self.model.assert_not_called()
+        repo = self.store.owner_truth_echo_conversation_context_repository()
+
+        def delayed(**kwargs):
+            next(iter(repo._answer_turns.values()))["body"]["deadline"] = 0
+            return "迟到的答复"
+
+        self.model.side_effect = delayed
+        result = self.ask("a", "字" * 2000, "live").json()
+        self.assertEqual(result["status"], "failed")
+        self.assertFalse(result["shouldPlay"])
+        self.assertNotIn("answer", result)
+        self.assertTrue(self.post("a", "/status").json()["retryable"])
+
+    def test_lost_delivery_and_unavailable_context_cannot_admit_a_second_turn(self):
+        self.ask("a")
+        repo = self.store.owner_truth_echo_conversation_context_repository()
+        with patch.object(repo, "append_exchange", side_effect=main.OwnerTruthEchoConversationContextError()):
+            self.assertEqual(self.ask("b").status_code, 503)
+        self.assertEqual(self.model.call_count, 1)
+        self.assertEqual(self.ask("b").status_code, 200)
+
+    def test_supplement_uses_original_only_when_pending(self):
+        self.ask("a", "我在哪个学校毕业")
+        answer = self.ask("b", "我是说本科", replacesTurnId="a").json()["answer"]
+        self.assertIn("毕业；补充：我是说本科", self.model.call_args.kwargs["query"])
+        self.assertEqual(self.post("a", "/status").status_code, 409)
+        self.assertEqual(self.deliver("b", answer).status_code, 200)
+        self.assertEqual(self.ask("c", "不要替代", replacesTurnId="b").status_code, 409)
+
+    def test_status_delivery_replay_beyond_history_and_scope(self):
+        for i in range(4):
+            key = str(i)
+            answer = self.ask(key, "讲故事" + key).json()["answer"]
+            if not i:
+                first = answer
+                self.assertEqual(answer["conversationContext"]["turnCount"], 0)
+            for _ in range(2):
+                receipt = self.deliver(key, answer)
+                self.assertEqual(receipt.status_code, 200, receipt.text)
+                self.assertEqual(receipt.json()["conversationContext"]["revision"], i+1)
+        for r in [self.ask("0", "讲故事0"), self.post("0", "/status")]:
+            self.assertEqual(r.json()["answer"]["answerId"], first["answerId"])
+            self.assertFalse(r.json()["shouldPlay"])
+        self.assertEqual(self.ask("0", "换了内容").status_code, 409)
+        self.assertEqual(self.post("0", "/status", userId="owner-B").status_code, 404)
+        self.assertEqual(self.post("0", "/status", personaScope="family").status_code, 403)
+        self.assertEqual(self.model.call_count, 4)
+        self.ask("4")
+        self.assertNotIn("讲故事0", str(self.model.call_args.kwargs["recent_turns"]))
+
+    def test_receipt_can_retry_without_regenerating_when_history_write_fails(self):
+        answer = self.ask("x").json()["answer"]
+        repo = self.store.owner_truth_echo_conversation_context_repository()
+        with patch.object(repo, "append_exchange", side_effect=main.OwnerTruthEchoConversationContextError()):
+            self.assertEqual(self.deliver("x",answer).status_code, 503)
+        self.assertEqual(self.deliver("x",answer).status_code, 200)
+        self.assertEqual(self.model.call_count, 1)
+
+    def test_started_is_not_delivered_and_interrupt_wins(self):
+        a = self.ask("a", "聊聊我的学校", "live").json()["answer"]
+        args = dict(channel="live", playbackAttemptId="attempt", state="started")
+        self.assertEqual(self.deliver("a", a, **args, text="伪造").status_code, 400)
+        self.assertEqual(self.deliver("a", a, **args).json()["conversationContext"]["turnCount"], 0)
+        self.assertEqual(self.deliver("a", a, **dict(args, state="completed", playbackAttemptId="other")).status_code, 409)
+        for state in ("interrupted", "completed"):
+            response = self.deliver("a", a, **dict(args, state=state))
+            self.assertEqual(response.json()["state"], "interrupted")
+        self.ask("next", "哪一年")
+        self.assertEqual(self.model.call_args.kwargs["recent_turns"], [{"role":"user", "text":"聊聊我的学校"}])
+
+    def test_missing_audio_and_completed_audio(self):
+        for index, state in enumerate(("notStarted","completed")):
+            key = str(index)
+            a = self.ask(key, channel="live").json()["answer"]
+            args = dict(channel="live", playbackAttemptId="play-" + key)
+            if state == "completed":
+                self.deliver(key, a, **args, state="started")
+                for invalid in ([], [False], [1]):
+                    self.assertEqual(self.deliver(key, a, **args, state=state, playedSegments=invalid).status_code, 400)
+                args["playedSegments"] = [0]
+            self.assertEqual(self.deliver(key, a, **args, state=state).status_code, 200)
+        self.ask("next")
+        self.assertEqual([t["role"] for t in self.model.call_args.kwargs["recent_turns"]],
+                         ["user", "user", "assistant"])
+
+    def test_lost_receipt_retains_only_owner_question_and_late_audio_cannot_replace_it(self):
+        for session, started in (("lost", False), ("no-terminal", True)):
+            self.scope["productSessionId"] = session
+            a = self.ask("a", "聊聊我的学校", "live").json()["answer"]
+            args = dict(channel="live", playbackAttemptId="p")
+            if started:
+                self.assertEqual(self.deliver("a", a, **args, state="started").status_code, 200)
+            self.ask("b", "哪一年")
+            self.assertEqual(self.model.call_args.kwargs["recent_turns"],
+                             [{"role":"user", "text":"聊聊我的学校"}])
+            self.assertEqual(self.deliver("a", a, **args, state="completed").status_code, 409)
+
+    def test_only_explicit_failed_retry_can_generate_again(self):
+        self.assertEqual(self.post("lost", "/status").status_code, 404)
+        self.model.side_effect = [TimeoutError(), "重新回答。"]
+        self.assertTrue(self.ask("retry").json()["retryable"])
+        self.assertEqual(self.ask("retry").json()["status"], "failed")
+        self.assertEqual(self.ask("retry", "另一句", retry=True).status_code, 409)
+        self.assertEqual(self.model.call_count, 1)
+        a = self.ask("retry", retry=True).json()["answer"]
+        self.assertEqual(self.ask("retry", retry=True).json()["answer"], a)
+        self.assertEqual(self.model.call_count, 2)
+
+    def test_overlapping_generation_same_turn_and_late_result(self):
+        entered, release = Event(), Event()
+        def provider(**kwargs):
+            if kwargs["query"] == "旧问题":
+                entered.set()
+                release.wait(5)
+            return "回答：" + kwargs["query"]
+        self.model.side_effect = provider
+        with ThreadPoolExecutor() as pool:
+            future = pool.submit(self.ask, "a", "旧问题")
+            try:
+                self.assertTrue(entered.wait(3))
+                self.assertEqual(self.ask("a", "旧问题").status_code, 202)
+                self.assertEqual(self.post("a", "/status").json()["status"], "processing")
+                self.assertEqual(self.ask("b", "我是说本科", replacesTurnId="a").status_code, 200)
+            finally:
+                release.set()
+            self.assertEqual(future.result().status_code, 409)
+        self.assertEqual(self.model.call_count, 2)
+        self.assertNotIn("旧问题", self.post("a", "/status").text)
+
+    def test_scope_epoch_invalidates_replay_and_late_delivery(self):
+        a = self.ask("one").json()["answer"]
+        with patch.object(self.store, "get_owner_truth_vault",
+                          return_value={"ownerSubjectId":"owner-A","authorityEpoch":1,"status":"active"}):
+            self.assertEqual(self.post("one", "/status").status_code, 409)
+            self.assertEqual(self.deliver("one", a).status_code, 409)
+        self.assertEqual(self.model.call_count, 1)

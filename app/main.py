@@ -582,7 +582,7 @@ from app.services.owner_truth_legacy_shadow_parity import (
 from app.services.owner_truth_memory_projection import OwnerTruthMemoryProjectionService
 from app.services.echo_public_context import TIME_ZONE_HEADER, clock_context, is_explicit_public_query
 from app.services.echo_public_search import (
-    LIVE_SEARCH_RULE, PublicSearchResult, PublicSearchService, live_search_configured, public_query, public_search_question,
+    LIVE_SEARCH_RULE, LOCATION_PROMPT, PublicSearchResult, PublicSearchService, live_search_configured, public_query, public_search_question,
 )
 from app.services.formal_memory_conversation_snapshot import (
     FormalMemoryConversationSnapshotError,
@@ -590,6 +590,7 @@ from app.services.formal_memory_conversation_snapshot import (
     bind_provider_role_text,
 )
 from app.domain.owner_truth.echo_exclusions import owner_instruction
+from app.services.echo_answer_turns import EchoTurn
 from app.services.owner_truth_echo_conversation_context import (
     answer_evidence,
     invalid_evidence,
@@ -5135,6 +5136,8 @@ def _owner_truth_candidate_inbox_item_response(item: Any) -> Dict[str, Any]:
         "createdAt": item.created_at,
     }
     proposed_change_set = getattr(item, "proposed_change_set", None)
+    if getattr(item, "evidence_review", None):
+        response.update(item.evidence_review)
     if isinstance(proposed_change_set, Mapping):
         response["proposedChangeSet"] = dict(proposed_change_set)
     return response
@@ -7902,6 +7905,24 @@ async def database_request_unit_of_work(request: Request, call_next):
 async def _run_database_request(request, call_next, unit_of_work_factory, correlation_id, timer):
     command_id = secrets.token_hex(16)
     try:
+        if request.method == "POST" and request.url.path in {
+            "/echo/answers", "/echo/answers/status", "/echo/answers/delivery"
+        }:
+            receipt = request.url.path != "/echo/answers"
+            body = {} if receipt else await _request_json_payload(request)
+            if receipt or (body.get("clientTurnId") and body.get("productSessionId")
+                           and str(body.get("personaScope") or "personal").strip().lower() in {"personal", "self"}
+                           and not body.get("viewerFamilyMemberID")):
+                # Auth, context, admission and publication own short transactions.
+                # Do not pin a connection while waiting on the search or voice provider.
+                if timer:
+                    timer("enter")
+                response = await call_next(request)
+                if timer:
+                    timer("handler")
+                    timer("exit")
+                response.headers["X-DreamJourney-Correlation-Id"] = correlation_id
+                return response
         if (
             request.url.path == "/voice/realtime-token"
             and getattr(request, "method", None) == "POST"
@@ -10938,6 +10959,12 @@ def _live_theme_group_command(request, vault_id, topic_id, payload, *, confirmat
         if (not isinstance(edits,dict) or not set(edits)<=set(current['members'])
             or (action=='reject' and edits) or any(not isinstance(v,str) or not 1<=len(v.strip())<=4000 for v in edits.values())):
             raise LiveThemeConflict('invalidThemeEdits')
+        if action == 'accept' and current.get('reviewRequired'):
+            reviewed = payload.get('reviewedAtoms', {})
+            if (not isinstance(reviewed, dict) or any(
+                    reviewed.get(atom) != current['members'][atom]['proposalHash']
+                    for atom in current['reviewRequired'] if atom not in edits)):
+                raise LiveThemeConflict('individualEvidenceReviewRequired')
         corrected_values=store.owner_truth_live_topic_repository().prepare_primary_edits(revision=current,edits=edits)
     command=OwnerTruthMemoryChangeSetGroupCommand(command_id=payload.get('commandId',''),
         selections=tuple(OwnerTruthMemoryChangeSetGroupSelection(candidate_id=item['candidateId'],
@@ -18143,11 +18170,36 @@ def _has_answer_before_legacy_gap(text: str, query: str, context: str) -> bool:
     )
 
 
+def _echo_turn_response(result):
+    return JSONResponse(content=result, status_code=202 if result["status"] == "processing" else 200,
+                        headers={"Cache-Control": "no-store"})
+
+
+@app.post("/echo/answers/status")
+def echo_answer_status(request: Request, payload: Dict[str, Any]) -> JSONResponse:
+    owner, payload = _principal_owned_payload(request, payload)
+    context = _owner_truth_private_echo_session_context(request, owner_subject_id=owner, payload=payload)
+    return _echo_turn_response(EchoTurn(store, context, payload).status())
+
+
+@app.post("/echo/answers/delivery")
+def echo_answer_delivery(request: Request, payload: Dict[str, Any]) -> JSONResponse:
+    owner, payload = _principal_owned_payload(request, payload)
+    context = _owner_truth_private_echo_session_context(request, owner_subject_id=owner, payload=payload)
+    try:
+        result = EchoTurn(store, context, payload).deliver(payload)
+    except OwnerTruthEchoConversationContextError as error:
+        raise HTTPException(503, detail={"code":"ownerTruthEchoConversationContextUnavailable",
+                                        "retryable":True}) from error
+    return JSONResponse(content=result, headers={"Cache-Control":"no-store"})
+
+
 @app.post("/echo/answers")
 def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONResponse:
     with echo_phase("access"):
         owner_subject_id, payload = _principal_owned_payload(request, payload)
-        query = str(payload.get("query") or "").strip()
+        query = payload.get("query")
+        query = query.strip() if isinstance(query, str) else ""
         if not query:
             raise HTTPException(status_code=400, detail="query is required")
         if len(query) > DeepSeekEchoAnswerProxy.maximum_query_characters:
@@ -18169,6 +18221,21 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
             owner_subject_id=owner_subject_id,
             payload=payload,
         )
+    turn = None
+    if "deliveryChannel" in payload and not (product_session_id and client_turn_id and text_session_context):
+        raise HTTPException(400, detail="personal turn identity required")
+    if text_session_context and product_session_id and client_turn_id:
+        turn = EchoTurn(store, text_session_context, payload)
+        try:
+            cached = turn.begin(query, payload)
+        except OwnerTruthEchoConversationContextError as error:
+            raise HTTPException(503, detail={"code": "ownerTruthEchoConversationContextUnavailable",
+                                             "retryable": True}) from error
+        if cached is not None:
+            return _echo_turn_response(cached)
+        if turn.parent_query:
+            query = turn.parent_query + "；补充：" + query
+            payload["query"] = query
     text_conversation_context = None
     if product_session_id:
         # A product session is always a server-owned conversation. Never let
@@ -18202,22 +18269,26 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     instruction = owner_instruction(query)[0] if text_conversation_context is not None else None
     retrieval_query = query
-    if text_conversation_context is not None:
+    if text_conversation_context is not None and not instruction:
         retrieval_query = resolve_owner_truth_retrieval_query(
             query=query,
             recent_turns=text_conversation_context.prompt_turns,
             memory_dialogue_enabled=settings.owner_truth_memory_dialogue_enabled,
         ).retrieval_query
     with echo_phase("context"):
-        packet, owner_truth_audit_context, owner_truth_materialization = (
-            _build_authorized_echo_context(
+        if instruction and ContextPacketBuilder.safety_allows_persona(query):
+            safety = SAFETY_POLICY.evaluate(query)
+            packet = {"safetyPolicy": safety.model_dump(mode="json"),
+                      "aiDisclosure": safety.disclosure.model_dump(mode="json")}
+            owner_truth_materialization = None
+        else:
+            packet, owner_truth_audit_context, owner_truth_materialization = _build_authorized_echo_context(
                 request,
                 owner_subject_id=owner_subject_id,
                 payload=payload,
                 authority_context=owner_truth_audit_context,
                 retrieval_query=retrieval_query,
             )
-        )
     safety = packet.get("safetyPolicy") if isinstance(packet, dict) else None
     effects = safety.get("effects") if isinstance(safety, dict) else None
     provider_effects_allowed = bool(
@@ -18278,7 +18349,7 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
         evidence = answer_evidence(store, owner_subject_id,
             (packet.get("generationContext") or {}).get("sourceRefs") or [], owner_truth_materialization)
     public_information = PublicSearchResult("notRequested")
-    if (not instruction and provider_effects_allowed and (not owner_truth_retrieval_fallback or dialogue_enabled)
+    if (search_plan is not None and not instruction and provider_effects_allowed and (not owner_truth_retrieval_fallback or dialogue_enabled)
             and not requires_authorized_memory and settings.echo_public_search_enabled):
         # Authorized route only; never pass memory or recent turns into search.
         search_started_at = time.monotonic()
@@ -18324,7 +18395,7 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
         fallback_reason = "ownerTruthQueryNoMatch"
     elif provider_effects_allowed and public_information.status in {"locationRequired", "unavailable", "noResults"}:
         answer_text = (
-            "请告诉我想查询的城市或具体地标，我再帮你查天气或附近店铺。"
+            LOCATION_PROMPT
             if public_information.status == "locationRequired"
             else "暂时查不到可靠的实时信息，请稍后再试。"
         )
@@ -18544,7 +18615,10 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
                      or (ref in inherited and ref.get("source") == "projection")]
             if check and invalid_evidence(store, text_session_context, check):
                 raise HTTPException(status_code=409, detail={"code":"echoEvidenceChanged"})
-        if provider_effects_allowed and provider != "service-fallback" and answer_text:
+        if turn is not None:
+            turn.evidence = evidence
+            conversation_context_summary = text_conversation_context.public_summary(source="server")
+        elif provider_effects_allowed and provider != "service-fallback" and answer_text:
             try:
                 recorded_context = OwnerTruthEchoConversationContextService(
                     store
@@ -18572,32 +18646,33 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
     if family_binding and not binding_is_current(store, family_binding):
         raise HTTPException(status_code=403, detail="echoFamilyQueryNotAuthorized")
 
-    return JSONResponse(
-        content={
-            "status": "answered",
-            "answer": {
-                "schemaVersion": "echo-answer-v1",
-                "answerId": answer_id,
-                "text": answer_text,
-                "provider": provider,
-                "model": model,
-                "createdAt": datetime.now(timezone.utc).isoformat(),
-                "contextTraceId": str(packet.get("traceId") or ""),
-                "contextVersion": str(packet.get("contextVersion") or ""),
-                "citations": citations,
-                "aiDisclosure": packet.get("aiDisclosure") or {},
-                "fallbackReason": fallback_reason,
-                "memoryGrounding": {
-                    "schemaVersion": "echo-memory-grounding-v1",
-                    "outcome": memory_outcome,
-                    "handoff": memory_handoff,
-                },
-                "conversationContext": conversation_context_summary,
-                "publicInformation": public_information.public_metadata(),
-            },
+    answer = {
+        "schemaVersion": "echo-answer-v1",
+        "answerId": answer_id,
+        "text": answer_text,
+        "provider": provider,
+        "model": model,
+        "createdAt": datetime.now(timezone.utc).isoformat(),
+        "contextTraceId": str(packet.get("traceId") or ""),
+        "contextVersion": str(packet.get("contextVersion") or ""),
+        "citations": citations,
+        "aiDisclosure": packet.get("aiDisclosure") or {},
+        "fallbackReason": fallback_reason,
+        "memoryGrounding": {
+            "schemaVersion": "echo-memory-grounding-v1",
+            "outcome": memory_outcome,
+            "handoff": memory_handoff,
         },
-        headers={"Cache-Control": "no-store"},
-    )
+        "conversationContext": conversation_context_summary,
+        "publicInformation": public_information.public_metadata(),
+    }
+    if turn is not None:
+        if _request_user_principal_id(request):
+            principal = _auth_session_service().resolve_access_token(_request_bearer_token(request))
+            if not principal or principal.get("userId") != owner_subject_id:
+                raise HTTPException(403, detail="echo access changed")
+        return _echo_turn_response(turn.finish(answer, failed=provider == "service-fallback"))
+    return _echo_turn_response({"status":"answered", "answer":answer})
 
 
 @app.post("/voice/realtime-token")

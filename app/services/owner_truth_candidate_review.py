@@ -185,6 +185,7 @@ class OwnerTruthCandidateInboxItem:
     candidate_row_version: int
     created_at: str | None = None
     proposed_change_set: Mapping[str, Any] | None = None
+    evidence_review: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -311,9 +312,24 @@ def _assert_generic_activation_allowed(candidate: OwnerTruthCandidateSnapshot) -
         )
 
 
+def _owner_evidence_review(candidate, row):
+    from app.domain.owner_truth.echo_evidence import review_evidence
+    from app.domain.owner_truth.echo_exclusions import usable_turns
+    metadata = row.get("metadata") or {}
+    indices = candidate.content.get("sourceTurnIndices") or []
+    if not indices or not metadata.get("conversationTurns"):
+        return {}
+    turns = usable_turns(metadata["conversationTurns"], for_memory=True)
+    original = [t["text"] for t in turns if t["index"] in indices and t["role"] == "user"]
+    if len(original) != len(indices):
+        return {"requiresIndividualReview": True, "reviewReason": "sourceUnavailable"}
+    return review_evidence(candidate.content.get("statement"), original)
+
+
 def _inbox_item(
     candidate: OwnerTruthCandidateSnapshot,
     *,
+    evidence_review=None,
     created_at: str | None = None,
     proposed_change_set: Mapping[str, Any] | None = None,
 ) -> OwnerTruthCandidateInboxItem:
@@ -330,6 +346,7 @@ def _inbox_item(
         content_hash=candidate.content_hash,
         source_refs=tuple(deepcopy(item) for item in candidate.source_refs),
         review_mode=str(payload.get("reviewMode") or "single"),
+        evidence_review=evidence_review,
         candidate_row_version=candidate.row_version,
         created_at=created_at,
         proposed_change_set=(
@@ -1949,7 +1966,7 @@ class PostgresOwnerTruthCandidateReviewRepository:
                     c.candidate_kind, c.perspective_type, c.epistemic_status,
                     c.sensitivity, c.decision_status, c.policy_version,
                     c.authority_epoch, c.row_version, c.content_hash,
-                    c.payload_schema_version, c.payload, c.created_at
+                    c.payload_schema_version, c.payload, c.created_at, s.metadata
                 FROM owner_truth.memory_candidates AS c
                 JOIN owner_truth.sources AS s
                   ON s.vault_id = c.vault_id AND s.id = c.source_id
@@ -1996,6 +2013,7 @@ class PostgresOwnerTruthCandidateReviewRepository:
                 items.append(
                     _inbox_item(
                         candidate,
+                        evidence_review=_owner_evidence_review(candidate, row),
                         created_at=(row.get("created_at").isoformat() if row.get("created_at") else None),
                         proposed_change_set=(proposal.payload() if proposal is not None else None),
                     )
@@ -2257,12 +2275,15 @@ class PostgresOwnerTruthCandidateReviewRepository:
                     candidate_id=candidate_id,
                     context=context,
                 )
-                self._assert_candidate_live(
+                source = self._assert_candidate_live(
                     cursor,
                     candidate=candidate,
                     context=context,
                     vault=vault,
                 )
+                if (not getattr(self, "_live_theme_member_scope", None)
+                        and _owner_evidence_review(candidate, source).get("requiresIndividualReview")):
+                    raise OwnerTruthCandidateReviewConflict("individualEvidenceReviewRequired")
                 if candidate.decision is not CandidateDecision.PENDING:
                     raise OwnerTruthCandidateReviewConflict(
                         "terminal Candidate cannot enter a ChangeSet group"
@@ -3982,7 +4003,7 @@ class PostgresOwnerTruthCandidateReviewRepository:
         context: OwnerTruthCommandContext,
         vault: Mapping[str, Any],
         expected_source_version: int | None = None,
-    ) -> None:
+    ) -> Mapping[str, Any]:
         if candidate.authority_epoch != int(vault["authority_epoch"]):
             raise OwnerTruthCandidateReviewSourceInactive("Candidate authority epoch is stale")
         cursor.execute(
@@ -4010,6 +4031,7 @@ class PostgresOwnerTruthCandidateReviewRepository:
             allowed=getattr(self,"_live_theme_member_scope",{})
             if allowed.get(candidate.candidate_id)!=candidate.payload.get("proposalHash"):
                 raise OwnerTruthCandidateReviewConflict("Live theme requires its current visible group revision")
+        return source
 
     @staticmethod
     def _assert_candidate_has_no_receipt(cursor: Any, *, candidate: OwnerTruthCandidateSnapshot) -> None:

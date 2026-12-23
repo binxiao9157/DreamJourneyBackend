@@ -328,7 +328,7 @@ class PostgresOwnerTruthCandidateExtractionRepository:
         cursor.execute(
             """
             SELECT owner_subject_id, authority_epoch, source_version, state, content_hash,
-                source_kind, content_payload
+                source_kind, content_payload, metadata
             FROM owner_truth.sources
             WHERE vault_id = %s AND id = %s
             FOR SHARE
@@ -357,6 +357,10 @@ class PostgresOwnerTruthCandidateExtractionRepository:
                 "synthetic Candidate extraction requires a text-bearing Source"
             )
         source_text = str((source["content_payload"] or {}).get("text") or "")
+        if (source.get("metadata") or {}).get("liveSegments"):
+            from app.services.owner_truth_live_recovery import source_turns
+            turns = source_turns(cursor, source["metadata"], record.source_ref.source_id)
+            source_text = "\n".join(t["text"] for t in turns if t["role"] == "user")
         for candidate in record.candidate_records:
             evidence_refs = candidate.payload.get("evidenceRefs") or []
             span = evidence_refs[0].get("span") if evidence_refs else None
@@ -533,6 +537,15 @@ class PostgresOwnerTruthCandidateExtractionInputRepository:
                 metadata = json.loads(metadata)
             except json.JSONDecodeError:
                 metadata = None
+        if isinstance(metadata, Mapping) and metadata.get("liveSegments"):
+            from app.services.owner_truth_live_recovery import LiveRecoveryConflict, source_turns
+            try:
+                with self._cursor() as cursor:
+                    turns = source_turns(cursor, metadata, source_id)
+            except LiveRecoveryConflict as error:
+                raise OwnerTruthCandidateExtractionInputUnavailable("Live segment unavailable") from error
+            metadata = dict(metadata, conversationTurns=turns)
+            text = "\n".join(t["text"] for t in turns if t["role"] == "user")
         return OwnerTruthCandidateExtractionInput(
             source_content_hash=str(source["content_hash"]),
             source_text=text if isinstance(text, str) else "",

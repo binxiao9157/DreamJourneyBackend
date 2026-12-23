@@ -1765,6 +1765,30 @@ class OwnerTruthCandidateExtractionWorkerTests(unittest.TestCase):
         self.assertEqual(raised.exception.stage, "supportValidate")
         self.assertEqual(raised.exception.reason, "factOmitted")
 
+    def test_wrong_semantic_support_never_promotes_owner_question(self):
+        from app.services.owner_truth_live_memory_support import validate_live_memory_support_with_coverage
+        supported, assessments = validate_live_memory_support_with_coverage(
+            turns=[dict(index=1, role="user", text="我是哪年毕业的")],
+            memories=[dict(memoryKind="experience", summary="我2019年毕业", sourceTurnIndices=[1])],
+            review=dict(schemaVersion="owner-truth-live-memory-support-v1",
+                        turnAssessments=[dict(turnIndex=1,speechAct="assertion")],
+                        memoryAssessments=[dict(memoryIndex=0,verdict="supported",supportingTurnIndices=[1])],
+                        omittedFactBearingTurnIndices=[]))
+        self.assertEqual(supported, [])
+        self.assertNotEqual(assessments[0]["speechAct"], "assertion")
+
+    def test_review_against_owner_words_flags_critical_changes(self):
+        from app.domain.owner_truth.echo_evidence import review_evidence
+        for source, fact in (("我在2016年毕业于甲大学","我在2019年毕业于乙大学"),
+                             ("我父亲在苏州读书","我在苏州读书"), ("买书花了100元","买书花了100万元"),
+                             ("我没去过上海","我去过上海"), ("大约2018年","2018年"),
+                             ("用了110元","用了10元"), ("父亲陪母亲读书","母亲陪父亲读书"),
+                             ("我喜欢看书。我在哪年毕业？", "我喜欢看书。我2016年毕业。")):
+            comparison = review_evidence(fact, [source])
+            self.assertTrue(comparison["requiresIndividualReview"], source)
+            self.assertEqual(comparison["evidenceText"], source)
+        self.assertFalse(review_evidence("我喜欢读书", ["我喜欢看书"])["requiresIndividualReview"])
+
     def test_b7_question_suffix_does_not_drop_an_explicit_correction(self) -> None:
         correction = "不是晚霞，测试清单代号是晨星，记住了吗？"
         organizer = _RecordingLiveMemoryOrganizer(
