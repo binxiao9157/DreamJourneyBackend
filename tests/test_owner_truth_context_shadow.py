@@ -360,6 +360,31 @@ class OwnerTruthContextShadowTests(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, rendered_summary)
 
+    def test_ranking_build_hashes_final_context_and_public_read_still_hashes_selection(self):
+        from unittest.mock import patch
+        from app.services import owner_truth_context_shadow as shadow
+        from app.services import owner_truth_context_shadow_build as build
+
+        entry = self._candidate(kind=MemoryKind.EXPERIENCE, content={"summary": "新图书室"})
+        self._activate(entry, command_id="context-hash-scope")
+        self.projection_service.rebuild(context=self.context)
+        reader = OwnerTruthContextShadowReadService(self.store, enabled=True)
+        builder = OwnerTruthContextShadowBuildService(self.store, enabled=True)
+        with patch.object(shadow, "_context_hash", wraps=shadow._context_hash) as selection:
+            first = reader.read(context=self.context)
+            self.assertTrue(first["contextHash"])
+            selection.assert_called_once()
+            selection.reset_mock()
+            with patch.object(build, "_context_build_hash", wraps=build._context_build_hash) as final:
+                result = builder.build(context=self.context, payload={"query": "图书室在哪儿？"})
+                final.assert_called_once()
+                self.assertTrue(result["contextHash"])
+                self.assertEqual(result["contextHash"], build._context_build_hash(**final.call_args.kwargs))
+            selection.assert_not_called()
+        self.assertEqual(reader.read(context=self.context), first)
+        other = builder.build(context=self.context, payload={"query": "几点开门？"})
+        self.assertNotEqual(result["contextHash"], other["contextHash"])
+
     def test_shadow_build_uses_only_confirmed_citations_and_never_keeps_raw_query(self) -> None:
         experience = self._candidate(
             kind=MemoryKind.EXPERIENCE,

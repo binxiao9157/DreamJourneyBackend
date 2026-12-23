@@ -562,7 +562,31 @@ class ContextPacketBuilder:
     def _owner_truth_context_items(value: Any, *, field: str) -> List[Dict[str, Any]]:
         if not isinstance(value, list) or not all(isinstance(item, Mapping) for item in value):
             raise ValueError(f"owner truth context materialization {field} is invalid")
+        if field == "filteredContext":
+            return [ContextPacketBuilder._copy_filtered_item(item) for item in value]
         return [deepcopy(dict(item)) for item in value]
+
+    @staticmethod
+    def _copy_filtered_item(item: Mapping[str, Any]) -> Dict[str, Any]:
+        # A large vault can have thousands of rejected rows per answer.
+        # Copy their plain scalar fields and one-level citation dictionaries.
+        # Preserve deepcopy semantics for aliases, extensions and nested data.
+        row = dict(item)
+        scalars = (str, int, bool, float, type(None))
+        copied = {}
+        for key, val in row.items():
+            if type(key) is not str:
+                return deepcopy(dict(item))
+            if type(val) in scalars:
+                continue
+            if type(val) is not dict or not all(
+                type(k) is str and type(v) in scalars for k, v in val.items()
+            ):
+                return deepcopy(dict(item))
+            if id(val) not in copied:
+                copied[id(val)] = val.copy()
+            row[key] = copied[id(val)]
+        return row
 
     @staticmethod
     def _owner_truth_fallbacks(value: Any) -> List[str]:

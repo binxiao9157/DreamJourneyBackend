@@ -3,7 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import app.main as main_module
-from app.db.pool import ConnectionPoolExhausted
+from app.db.pool import ConnectionPoolExhausted, FactoryConnectionPool
 from app.db.uow import DatabaseUnitOfWork, UnitOfWorkMetrics
 from app.main import database_request_unit_of_work
 from app.services.postgres_store import PostgresStore
@@ -233,6 +233,204 @@ class DatabaseUnitOfWorkTests(unittest.TestCase):
         self.assertIsNot(observed["active"], request_uow)
         self.assertEqual(observed["row"], {"value": 1})
         self.assertEqual(connection.commits, 2)
+
+    def test_non_autocommit_connection_uses_select_1_to_start_implicit_root_tx(self):
+        connection = FakeConnection("psycopg-default")
+        connection.autocommit = False
+        connection.info = SimpleNamespace(transaction_status=0)
+        pool = RecordingPool([connection])
+        metrics = UnitOfWorkMetrics()
+
+        with DatabaseUnitOfWork(
+            pool,
+            metrics,
+            correlation_id="corr-non-ac",
+            command_id="cmd-non-ac",
+        ) as uow:
+            self.assertIs(uow.connection, connection)
+            self.assertEqual(connection.commits, 0)
+            self.assertEqual(connection.executed, [("SELECT 1", None)])
+
+        self.assertEqual(connection.commits, 1)
+        self.assertEqual(connection.rollbacks, 0)
+        self.assertEqual(pool.returned, [connection])
+        self.assertTrue(uow.committed)
+        self.assertEqual(
+            metrics.snapshot(),
+            {
+                "schemaVersion": 1,
+                "active": 0,
+                "checkouts": 1,
+                "committed": 1,
+                "rolledBack": 0,
+                "failed": 0,
+                "poolExhausted": 0,
+                "connectionReturnFailures": 0,
+            },
+        )
+
+    def test_autocommit_connection_uses_explicit_begin(self):
+        connection = FakeConnection("psycopg-autocommit")
+        connection.autocommit = True
+        connection.info = SimpleNamespace(transaction_status=0)
+        pool = RecordingPool([connection])
+        metrics = UnitOfWorkMetrics()
+
+        with DatabaseUnitOfWork(
+            pool,
+            metrics,
+            correlation_id="corr-ac",
+            command_id="cmd-ac",
+        ) as uow:
+            self.assertIs(uow.connection, connection)
+            self.assertEqual(connection.commits, 0)
+            self.assertEqual(connection.executed, [("BEGIN", None)])
+
+        self.assertEqual(connection.commits, 1)
+        self.assertEqual(connection.rollbacks, 0)
+        self.assertEqual(pool.returned, [connection])
+        self.assertTrue(uow.committed)
+        self.assertEqual(metrics.snapshot()["committed"], 1)
+
+    def test_dirty_connection_from_pool_fails_closed_without_commit(self):
+        for autocommit in (False, True):
+            for status in (1, 2, 3, 4):
+                with self.subTest(autocommit=autocommit, status=status):
+                    connection = FakeConnection(f"dirty-{autocommit}-{status}")
+                    connection.autocommit = autocommit
+                    connection.info = SimpleNamespace(transaction_status=status)
+                    pool = RecordingPool([connection])
+                    metrics = UnitOfWorkMetrics()
+                    uow = DatabaseUnitOfWork(
+                        pool,
+                        metrics,
+                        correlation_id="corr-dirty",
+                        command_id="cmd-dirty",
+                    )
+
+                    with self.assertRaisesRegex(RuntimeError, "not idle"):
+                        with uow:
+                            self.fail("must not enter UoW with dirty connection")
+
+                    self.assertEqual(connection.executed, [])
+                    self.assertEqual(connection.commits, 0)
+                    self.assertEqual(connection.rollbacks, 1)
+                    self.assertEqual(pool.returned, [connection])
+                    self.assertFalse(uow.committed)
+                    self.assertIsNone(uow.connection)
+                    self.assertEqual(
+                        metrics.snapshot(),
+                        {
+                            "schemaVersion": 1,
+                            "active": 0,
+                            "checkouts": 1,
+                            "committed": 0,
+                            "rolledBack": 1,
+                            "failed": 1,
+                            "poolExhausted": 0,
+                            "connectionReturnFailures": 0,
+                        },
+                    )
+
+    def test_dirty_connection_rollback_failure_still_returns_and_releases(self):
+        connection = FakeConnection("dirty-rollback-fail")
+        connection.autocommit = False
+        connection.info = SimpleNamespace(transaction_status=2)
+
+        def failing_rollback():
+            connection.rollbacks += 1
+            raise RuntimeError("rollback boom")
+
+        connection.rollback = failing_rollback
+        pool = RecordingPool([connection])
+        metrics = UnitOfWorkMetrics()
+        uow = DatabaseUnitOfWork(
+            pool,
+            metrics,
+            correlation_id="corr-dirty-rb-fail",
+            command_id="cmd-dirty-rb-fail",
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "rollback boom"):
+            with uow:
+                self.fail("must not enter UoW with dirty connection")
+
+        self.assertEqual(connection.executed, [])
+        self.assertEqual(connection.commits, 0)
+        self.assertEqual(connection.rollbacks, 1)
+        self.assertEqual(pool.returned, [connection])
+        self.assertFalse(uow.committed)
+        self.assertIsNone(uow.connection)
+        snapshot = metrics.snapshot()
+        self.assertEqual(snapshot["active"], 0)
+        self.assertEqual(snapshot["failed"], 1)
+        self.assertEqual(snapshot["rolledBack"], 0)
+        self.assertEqual(snapshot["committed"], 0)
+
+    def test_root_transaction_start_failure_rolls_back_and_returns_connection(self):
+        connection = FakeConnection("start-fail")
+        connection.autocommit = False
+        connection.info = SimpleNamespace(transaction_status=0)
+        connection.fail_next = True
+        pool = RecordingPool([connection])
+        metrics = UnitOfWorkMetrics()
+        uow = DatabaseUnitOfWork(
+            pool,
+            metrics,
+            correlation_id="corr-start-fail",
+            command_id="cmd-start-fail",
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "statement failed"):
+            with uow:
+                self.fail("must not enter UoW when root tx start fails")
+
+        self.assertEqual(connection.executed, [("SELECT 1", None)])
+        self.assertEqual(connection.commits, 0)
+        self.assertEqual(connection.rollbacks, 1)
+        self.assertEqual(pool.returned, [connection])
+        self.assertFalse(uow.committed)
+        self.assertIsNone(uow.connection)
+        snapshot = metrics.snapshot()
+        self.assertEqual(snapshot["active"], 0)
+        self.assertEqual(snapshot["failed"], 1)
+        self.assertEqual(snapshot["rolledBack"], 1)
+        self.assertEqual(snapshot["committed"], 0)
+
+    def test_factory_pool_preserves_fake_and_non_autocommit_semantics(self):
+        fake = FakeConnection("factory-fake")
+        fake_pool = FactoryConnectionPool(lambda: fake)
+        fake_metrics = UnitOfWorkMetrics()
+
+        with DatabaseUnitOfWork(
+            fake_pool,
+            fake_metrics,
+            correlation_id="corr-factory-fake",
+            command_id="cmd-factory-fake",
+        ):
+            self.assertEqual(fake.executed, [("BEGIN", None)])
+
+        self.assertEqual(fake.commits, 1)
+        self.assertEqual(fake.closes, 1)
+        self.assertEqual(fake_metrics.snapshot()["active"], 0)
+
+        non_ac = FakeConnection("factory-non-ac")
+        non_ac.autocommit = False
+        non_ac.info = SimpleNamespace(transaction_status=0)
+        non_ac_pool = FactoryConnectionPool(lambda: non_ac)
+        non_ac_metrics = UnitOfWorkMetrics()
+
+        with DatabaseUnitOfWork(
+            non_ac_pool,
+            non_ac_metrics,
+            correlation_id="corr-factory-non-ac",
+            command_id="cmd-factory-non-ac",
+        ):
+            self.assertEqual(non_ac.executed, [("SELECT 1", None)])
+
+        self.assertEqual(non_ac.commits, 1)
+        self.assertEqual(non_ac.closes, 1)
+        self.assertEqual(non_ac_metrics.snapshot()["active"], 0)
 
 
 class DatabaseRequestUnitOfWorkTests(unittest.IsolatedAsyncioTestCase):

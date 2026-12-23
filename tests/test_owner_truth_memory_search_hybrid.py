@@ -115,6 +115,27 @@ class OwnerTruthMemorySearchHybridTests(unittest.TestCase):
         self.first = first
         self.second = second
 
+    def test_echo_breaks_out_embedding_and_never_reports_a_skipped_query(self):
+        from app.services.echo_provider_timing import observe_echo_request
+
+        for query, available in (("我哪年大学毕业", True), ("临时换问", False)):
+            with self.subTest(query=query):
+                repository = _HybridRepository(())
+                service = OwnerTruthMemorySearchReadService(
+                    _Store(self.projection, repository),
+                    hybrid_ranker=OwnerTruthMemorySearchHybridRanker(_Provider()),
+                )
+                with self.assertLogs("uvicorn.error.echo_timing", level="INFO") as logs:
+                    with observe_echo_request("b" * 32):
+                        result = service.read(context=self.context, query=query, limit=5)
+                self.assertEqual(result.retrieval_mode, "deterministicTextFallback")
+                self.assertEqual(len(repository.requests), int(available))
+                line, = [r.getMessage() for r in logs.records]
+                for field in ("embeddingMs=", "documentsMs=", "lexicalMs="):
+                    self.assertIn(field, line)
+                self.assertEqual("hybridQueryMs=" in line, available)
+                self.assertNotIn(query, line)
+
     def test_hybrid_branch_rehydrates_only_current_hash_bound_documents(self) -> None:
         repository = _HybridRepository((
             OwnerTruthHybridSearchCandidate(

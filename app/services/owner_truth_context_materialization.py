@@ -17,6 +17,7 @@ import logging
 from time import monotonic_ns
 from typing import Any, Mapping
 
+from app.services.echo_provider_timing import record_echo_duration
 from app.services.echo_reference_grounding import render_reference_context, reference_context
 
 from app.domain.owner_truth.formal_fact_eligibility import (
@@ -158,7 +159,10 @@ class OwnerTruthContextMaterializationService:
         recheck_ns = None
         if state == "ready":
             recheck_started = monotonic_ns()
-            projection = OwnerTruthMemoryProjectionService(self._store).read_for_context(context=context)
+            projection = OwnerTruthMemoryProjectionService(self._store).read_for_materialization(
+                context=context,
+                selected_versions={str(item.get("memoryVersionId") or "") for item in selected_context},
+            )
             matches = self._projection_matches_authority(projection=projection, authority=authority)
             recheck_ns = monotonic_ns() - recheck_started
             if not matches:
@@ -232,6 +236,10 @@ class OwnerTruthContextMaterializationService:
             },
         }
         finished = monotonic_ns()
+        record_echo_duration("materialize", finished - started)
+        record_echo_duration("selection", selected_at - started)
+        if recheck_ns is not None:
+            record_echo_duration("hydrateCheck", recheck_ns)
         if finished - started >= 1_000_000_000:
             # Search is part of selection. Remaining includes rendering and hashing.
             logging.getLogger(__name__).warning(

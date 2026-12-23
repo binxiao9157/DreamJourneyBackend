@@ -171,6 +171,24 @@ class EchoAnswerAPITests(unittest.TestCase):
     def tearDown(self) -> None:
         self.store_patch.stop()
 
+    def test_echo_http_timing_covers_transaction_and_hides_client_identifiers(self):
+        with self.assertLogs("uvicorn.error.echo_timing", level="INFO") as logs:
+            with patch.object(main_module.DeepSeekEchoAnswerProxy, "request_answer",
+                              return_value="simple answer"):
+                response = self.client.post(
+                    "/echo/answers",
+                    json={"userId": "synthetic-owner", "query": "请讲一个故事"},
+                    headers={"X-DreamJourney-Correlation-Id": "caller-value"},
+                )
+            self.client.get("/live")
+        self.assertEqual(response.status_code, 200)
+        line, = [r.getMessage() for r in logs.records]
+        self.assertIn(response.headers["X-DreamJourney-Correlation-Id"], line)
+        for field in ("totalMs", "enterMs", "exitMs", "contextMs", "accessMs", "providerMs"):
+            self.assertIn(field + "=", line)
+        for value in ("caller-value", "synthetic-owner", "请讲一个故事", "simple answer"):
+            self.assertNotIn(value, line)
+
     def test_answer_uses_authorized_context_and_returns_citations(self) -> None:
         user_id = "echo_answer_owner"
         created = self.client.post(

@@ -128,36 +128,73 @@ class EchoContextIsolationRegressionTests(unittest.TestCase):
             self.service.build(context=replace(self.context, actor_subject_id="foreign"), payload={"query": "自行车"})
 
     def test_revision_or_epoch_change_during_final_recheck_discards_all_context(self):
-        original = OwnerTruthMemoryProjectionService.read_for_context
+        original_selection = OwnerTruthMemoryProjectionService.read_for_selection
+        original_materialization = OwnerTruthMemoryProjectionService.read_for_materialization
         for field, value in (("checkpoint", "stale"), ("authorityEpoch", 999), ("state", "rebuilding")):
             calls = []
-            def read(service, *, context):
-                result = original(service, context=context)
-                calls.append(True)
-                if len(calls) > 1:
+            selected_nonempty = []
+
+            def read_selection(service, *, context):
+                result = original_selection(service, context=context)
+                calls.append("selection")
+                return result
+
+            def read_materialization(service, *, context, selected_versions):
+                has_selected = bool(selected_versions)
+                result = original_materialization(
+                    service, context=context, selected_versions=selected_versions
+                )
+                calls.append("materialization")
+                selected_nonempty.append(has_selected)
+                if calls == ["selection", "materialization"]:
                     result[field] = value
                 return result
-            with self.subTest(field=field), patch.object(OwnerTruthMemoryProjectionService, "read_for_context", read):
-                result = self.build()
-            self.assertEqual(len(calls), 2)
-            self.assertNotEqual(result["state"], "ready")
-            self.assertEqual(result["selectedContext"], [])
-            self.assertEqual(result["typedCitations"], [])
-            self.assertEqual(result["generationContext"]["text"], "")
+
+            with self.subTest(field=field):
+                with patch.object(
+                    OwnerTruthMemoryProjectionService, "read_for_selection", read_selection
+                ), patch.object(
+                    OwnerTruthMemoryProjectionService, "read_for_materialization", read_materialization
+                ):
+                    result = self.build()
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(calls, ["selection", "materialization"])
+                self.assertEqual(selected_nonempty, [True])
+                self.assertNotEqual(result["state"], "ready")
+                self.assertEqual(result["selectedContext"], [])
+                self.assertEqual(result["typedCitations"], [])
+                self.assertEqual(result["generationContext"]["text"], "")
 
     def test_rights_revocation_between_selection_and_final_read_fails_closed(self):
-        original = OwnerTruthMemoryProjectionService.read_for_context
+        original_selection = OwnerTruthMemoryProjectionService.read_for_selection
+        original_materialization = OwnerTruthMemoryProjectionService.read_for_materialization
         calls = []
-        def read(service, *, context):
-            calls.append(True)
-            if len(calls) == 2:
+        selected_nonempty = []
+
+        def read_selection(service, *, context):
+            calls.append("selection")
+            return original_selection(service, context=context)
+
+        def read_materialization(service, *, context, selected_versions):
+            calls.append("materialization")
+            selected_nonempty.append(bool(selected_versions))
+            if calls == ["selection", "materialization"]:
                 self.store.projection_repository._rights_repository.record(
                     context=context, command=OwnerTruthProjectionRightsRevisionCommand(
                         command_id="revoke", authority_epoch=0, expected_revision=0,
                         state=ProjectionRightsState.REVOKED, event_hash="b" * 64))
-            return original(service, context=context)
-        with patch.object(OwnerTruthMemoryProjectionService, "read_for_context", read):
+            return original_materialization(
+                service, context=context, selected_versions=selected_versions
+            )
+
+        with patch.object(
+            OwnerTruthMemoryProjectionService, "read_for_selection", read_selection
+        ), patch.object(
+            OwnerTruthMemoryProjectionService, "read_for_materialization", read_materialization
+        ):
             result = self.build()
+        self.assertEqual(calls, ["selection", "materialization"])
+        self.assertEqual(selected_nonempty, [True])
         self.assertNotEqual(result["state"], "ready")
         self.assertEqual(result["selectedContext"], [])
         self.assertEqual(result["typedCitations"], [])

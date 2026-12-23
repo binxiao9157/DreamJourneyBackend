@@ -182,7 +182,7 @@ class OwnerTruthContextShadowBuildService:
         shadow = OwnerTruthContextShadowReadService(
             self._store,
             enabled=self._enabled,
-        ).read(context=context)
+        )._read_selection(context=context)
         # The shadow reader creates fresh rows for this build. Ranking only
         # replaces top-level keys and never mutates nested proof fields.
         selected_context = list(shadow.get("selectedContext") or [])

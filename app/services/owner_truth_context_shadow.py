@@ -140,11 +140,23 @@ class OwnerTruthContextShadowReadService:
         self._enabled = bool(enabled)
 
     def read(self, *, context: OwnerTruthCommandContext) -> dict[str, Any]:
+        result = self._read_selection(context=context)
+        if result["state"] == "ready":
+            result["contextHash"] = _context_hash(
+                authority_epoch=result["authorityEpoch"],
+                checkpoint=result["projectionCheckpoint"],
+                selected_context=result["selectedContext"],
+                filtered_context=result["filteredContext"],
+            )
+        return result
+
+    def _read_selection(self, *, context: OwnerTruthCommandContext) -> dict[str, Any]:
+        """Internal inputs. Each exporter hashes its own complete output."""
         _assert_owner_context(context)
         if not self._enabled:
             return self._base_result(context=context, state="disabled")
 
-        projection = OwnerTruthMemoryProjectionService(self._store).read_for_context(context=context)
+        projection = OwnerTruthMemoryProjectionService(self._store).read_for_selection(context=context)
         if str(projection.get("state") or "") != "ready":
             authority_epoch = projection.get("authorityEpoch")
             if isinstance(authority_epoch, bool) or not isinstance(authority_epoch, int):
@@ -323,12 +335,6 @@ class OwnerTruthContextShadowReadService:
         result["selectedContextSourceCounts"] = {
             OWNER_TRUTH_CONTEXT_SHADOW_SOURCE: len(selected_context)
         }
-        result["contextHash"] = _context_hash(
-            authority_epoch=authority_epoch,
-            checkpoint=checkpoint,
-            selected_context=selected_context,
-            filtered_context=filtered_context,
-        )
         return result
 
     @staticmethod

@@ -61,13 +61,52 @@ class EchoContextReadPostgresTests(unittest.TestCase):
         self.assertEqual(compact, expected)
         self.assertGreater(len(full["personMemoryModel"]), len(compact["personMemoryModel"]))
         materializer = OwnerTruthContextMaterializationService(self.store, enabled=True)
+        output_keys = ("selectedContext", "filteredContext", "typedCitations", "generationContext", "materializationHash")
+
+        def run_previous(payload, *, require_hit):
+            read_calls = []
+            selected_versions_seen = []
+
+            def read_selection(service, *, context):
+                read_calls.append("read_for_selection")
+                return OwnerTruthMemoryProjectionService.read(service, context=context)
+
+            def read_materialization(service, *, context, selected_versions):
+                read_calls.append("read_for_materialization")
+                selected_versions_seen.append(
+                    frozenset(selected_versions) if selected_versions is not None else None
+                )
+                return OwnerTruthMemoryProjectionService.read(service, context=context)
+
+            with patch.object(
+                OwnerTruthMemoryProjectionService, "read_for_selection", read_selection
+            ), patch.object(
+                OwnerTruthMemoryProjectionService, "read_for_materialization", read_materialization
+            ):
+                previous = materializer.build(context=self.context, payload=payload)
+            self.assertEqual(read_calls, ["read_for_selection", "read_for_materialization"])
+            self.assertEqual(len(selected_versions_seen), 1)
+            if require_hit:
+                self.assertTrue(selected_versions_seen[0])
+            return previous
+
         payload = {"query": "测试学校", "selectionMode": "deterministicTextFallback"}
-        with patch.object(OwnerTruthMemoryProjectionService, "read_for_context", OwnerTruthMemoryProjectionService.read):
-            previous = materializer.build(context=self.context, payload=payload)
+        previous = run_previous(payload, require_hit=False)
         current = materializer.build(context=self.context, payload=payload)
         self.assertEqual(current["state"], "ready")
-        for key in ("selectedContext", "filteredContext", "typedCitations", "generationContext", "materializationHash"):
+        for key in output_keys:
             self.assertEqual(current[key], previous[key])
+
+        with self.subTest(query="读书回忆"):
+            hit_payload = {"query": "读书回忆", "selectionMode": "deterministicTextFallback"}
+            hit_previous = run_previous(hit_payload, require_hit=True)
+            hit_current = materializer.build(context=self.context, payload=hit_payload)
+            self.assertEqual(hit_current["state"], "ready")
+            self.assertTrue(hit_current["selectedContext"])
+            self.assertTrue(hit_current["typedCitations"])
+            for key in output_keys:
+                self.assertEqual(hit_current[key], hit_previous[key])
+
         self.assertEqual(self.service.read(context=self.context), full)
 
     def test_trimmed_read_keeps_checkpoint_and_model_locks(self):

@@ -24,6 +24,7 @@ from app.domain.owner_truth.memory_projection import (
     OwnerTruthMemoryProjectionError,
 )
 from app.domain.owner_truth.source_commands import OwnerTruthCommandContext
+from app.services.echo_provider_timing import echo_phase
 from app.services.owner_truth_context_shadow_build import OwnerTruthContextShadowBuildService
 from app.services.owner_truth_context_materialization import OwnerTruthContextMaterializationService
 from app.services.owner_truth_memory_projection import OwnerTruthMemoryProjectionService
@@ -836,7 +837,14 @@ class OwnerTruthAnswerCitationService:
             authority.get("projectionCheckpoint"),
             field="authority.projectionCheckpoint",
         )
-        current_projection = OwnerTruthMemoryProjectionService(self._store).read(context=context)
+        # Only state, epoch and checkpoint are consumed here. The citation
+        # check read omits semanticConsolidation while rechecking every entry's
+        # shape, rights and revisions under the same locks. Never reuse the
+        # pre-generation snapshot for this fence.
+        with echo_phase("citationCheck"):
+            current_projection = OwnerTruthMemoryProjectionService(self._store).read_for_citation_check(
+                context=context,
+            )
         if not isinstance(current_projection, Mapping):
             raise OwnerTruthAnswerCitationConflict(
                 "Context projection changed before Answer/Citation persistence"

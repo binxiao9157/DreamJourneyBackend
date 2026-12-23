@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timedelta, timezone
 import hashlib
+import logging
 import secrets
+from time import monotonic_ns
 from typing import Any, Callable, Dict, Mapping, Optional
 from urllib.parse import urlparse, urlunparse
 
@@ -12,6 +14,10 @@ from app.core.config import Settings
 from app.services.realtime_voice_search import RealtimeSearchFrames
 from app.domain.owner_truth.source_commands import OwnerTruthCommandContext
 from app.services.owner_truth_memory_projection import OwnerTruthMemoryProjectionService
+
+
+_timing_logger = logging.getLogger(__name__ + ".timing")
+_timing_logger.setLevel(logging.INFO)
 
 
 class RealtimeVoiceProxyError(ValueError):
@@ -33,11 +39,76 @@ class RealtimeVoiceTrafficLimitExceeded(RuntimeError):
     pass
 
 
+class _ConnectionFinish:
+    """Per socket. A session end (152) never ends a reusable connection."""
+
+    def __init__(self) -> None:
+        self._connection: bytes | None = None
+        self._ambiguous = False
+        self.up_ns: int | None = None
+        self.down_ns: int | None = None
+        self.response_ns: int | None = None
+        self.session_up_ns: int | None = None
+        self.session_down_ns: int | None = None
+        self.matched = False
+
+    @staticmethod
+    def _event(data: bytes, kind: int) -> int | None:
+        if (len(data) < 8 or data[0] >> 4 != 1 or data[1] >> 4 != kind
+                or not (data[1] & 4) or (data[0] & 15) == 0):
+            return None
+        offset = 4 * (data[0] & 15) + (4 if (data[1] & 3) in (1, 3) else 0)
+        if len(data) < offset + 4:
+            return None
+        return int.from_bytes(data[offset:offset + 4], "big")
+
+    def forwarded_up(self, frame: bytes, at: int) -> None:
+        event = self._event(frame, 1)
+        if event == 102:
+            self.session_up_ns = at
+        if event == 2:
+            if (self.up_ns is not None or not self._connection
+                    or frame[:4] != b"\x11\x14\x10\x00" or frame[8:] != b"\x00\x00\x00\x02{}"):
+                self._ambiguous = True
+            if self.up_ns is None:
+                self.up_ns = at
+
+    def forwarded_down(self, frame: bytes, received: int, at: int) -> bool:
+        event = self._event(frame, 9)
+        if event == 152:
+            self.session_down_ns = at
+        if event not in (50, 52):
+            return False
+        if event == 52:
+            self.response_ns = received
+            self.down_ns = at
+        # Only the documented uncompressed, empty JSON acknowledgement
+        # with a matching length-delimited connection ID can complete early.
+        size = int.from_bytes(frame[8:12], "big")
+        if (frame[:4] != b"\x11\x94\x10\x00" or not 1 <= size <= 128
+                or len(frame) != size + 18 or frame[-6:] != b"\x00\x00\x00\x02{}"):
+            self._ambiguous = True
+            return False
+        identity = frame[12:12 + size]
+        if event == 50:
+            if self._connection is not None:
+                self._ambiguous = True
+            self._connection = identity
+            return False
+        if self.up_ns is None or received < self.up_ns or self._connection != identity:
+            self._ambiguous = True
+        self.matched = not self._ambiguous
+        return self.matched
+
+
 class _RealtimeVoiceTrafficBudget:
     def __init__(self, *, max_frame_bytes: int, max_session_bytes: int):
         self.max_frame_bytes = max(1, int(max_frame_bytes))
         self.max_session_bytes = max(self.max_frame_bytes, int(max_session_bytes))
         self.consumed_bytes = 0
+        self.finish = _ConnectionFinish()
+        self.last_uplink_ns: int | None = None
+        self.last_downlink_ns: int | None = None
 
     def consume(self, message: Any) -> None:
         size = len(message) if isinstance(message, bytes) else len(str(message).encode("utf-8"))
@@ -491,12 +562,17 @@ class RealtimeVoiceSessionBroker:
         lease: Dict[str, Any],
         *,
         connector: Optional[Callable[..., Any]] = None,
-    ) -> None:
+    ) -> str:
         if connector is None:
             try:
                 from websockets.asyncio.client import connect as connector
             except ImportError as exc:  # pragma: no cover
                 raise RealtimeVoiceUpstreamUnavailable("websocket client unavailable") from exc
+        started_ns = monotonic_ns()
+        pump_end_ns = None
+        close_sent_ns = None
+        close_origin = "openFailed"
+        traffic_budget = None
         try:
             traffic_budget = _RealtimeVoiceTrafficBudget(
                 max_frame_bytes=self.settings.realtime_voice_max_frame_bytes,
@@ -519,29 +595,69 @@ class RealtimeVoiceSessionBroker:
                 compression=None,
             )
             async with upstream_context as upstream:
-                tasks = {
-                    asyncio.create_task(
-                        self._client_to_upstream(client, upstream, traffic_budget, lease=lease)
-                    ),
-                    asyncio.create_task(
-                        self._upstream_to_client(upstream, client, traffic_budget)
-                    ),
-                    asyncio.create_task(self._watch_authorization(lease)),
-                }
-                done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-                for task in pending:
-                    task.cancel()
-                await asyncio.gather(*pending, return_exceptions=True)
-                for task in done:
-                    error = task.exception()
-                    if error is not None:
-                        raise error
+                uplink = asyncio.create_task(
+                    self._client_to_upstream(client, upstream, traffic_budget, lease=lease)
+                )
+                downlink = asyncio.create_task(
+                    self._upstream_to_client(upstream, client, traffic_budget)
+                )
+                auth = asyncio.create_task(self._watch_authorization(lease))
+                tasks = (auth, uplink, downlink)
+                close_origin = "cancelled"
+                try:
+                    done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                    close_origin = "auth" if auth in done else "client" if uplink in done else "upstream"
+                finally:
+                    pump_end_ns = monotonic_ns()
+                    for task in tasks:
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                # Keep policy and transport failures on the route's error paths.
+                for task in tasks:
+                    if not task.cancelled():
+                        task.result()
+                if any(task.cancelled() for task in done):
+                    raise asyncio.CancelledError()
+                if uplink in done:
+                    return "clientDisconnected"
+                # A clean upstream EOF ends the websocket, not an individual
+                # utterance. Deliver the last frame before closing downstream.
+                await client.close(code=1000, reason="voice upstream closed")
+                close_sent_ns = monotonic_ns()
+                return "upstreamClosed"
         except RealtimeVoiceAuthorizationRevoked:
             raise
         except RealtimeVoiceTrafficLimitExceeded:
             raise
         except Exception as exc:
             raise RealtimeVoiceUpstreamUnavailable("realtime voice upstream unavailable") from exc
+        finally:
+            # Relative timings only. Never log the ticket, frames, user or lease.
+            def elapsed(ns: int | None) -> int:
+                return -1 if ns is None else (ns - started_ns) // 1_000_000
+
+            if traffic_budget is not None:
+                # Uvicorn's default config handles server logs but leaves the
+                # application logger without a handler. Emit once, never the lease.
+                logger = _timing_logger if _timing_logger.hasHandlers() else logging.getLogger("uvicorn.error")
+                logger.info(
+                    "voiceRelayEnd origin=%s lastUpMs=%s lastDownMs=%s pumpEndMs=%s "
+                    "cleanCloseMs=%s exitMs=%s",
+                    close_origin,
+                    elapsed(traffic_budget.last_uplink_ns),
+                    elapsed(traffic_budget.last_downlink_ns),
+                    elapsed(pump_end_ns),
+                    elapsed(close_sent_ns),
+                    elapsed(monotonic_ns()),
+                )
+                finish = traffic_budget.finish
+                if finish.up_ns is not None or finish.down_ns is not None or finish.session_up_ns is not None:
+                    logger.info(
+                        "voiceRelayFinish finishUpMs=%d finishDownMs=%d responseMs=%d sessionUpMs=%d sessionDownMs=%d matched=%d",
+                        elapsed(finish.up_ns), elapsed(finish.down_ns), elapsed(finish.response_ns),
+                        elapsed(finish.session_up_ns), elapsed(finish.session_down_ns), int(finish.matched),
+                    )
 
     async def _client_to_upstream(
         self,
@@ -577,9 +693,12 @@ class RealtimeVoiceSessionBroker:
                 if len(forwarded) > len(original):
                     traffic_budget.consume(b"x" * (len(forwarded) - len(original)))
                 await upstream.send(forwarded)
+                traffic_budget.last_uplink_ns = monotonic_ns()
+                traffic_budget.finish.forwarded_up(forwarded, traffic_budget.last_uplink_ns)
             elif message.get("text") is not None:
                 traffic_budget.consume(message["text"])
                 await upstream.send(message["text"])
+                traffic_budget.last_uplink_ns = monotonic_ns()
 
     @staticmethod
     async def _upstream_to_client(
@@ -588,11 +707,19 @@ class RealtimeVoiceSessionBroker:
         traffic_budget: _RealtimeVoiceTrafficBudget,
     ) -> None:
         async for message in upstream:
+            received = monotonic_ns()
             traffic_budget.consume(message)
             if isinstance(message, bytes):
                 await client.send_bytes(message)
             else:
                 await client.send_text(str(message))
+            traffic_budget.last_downlink_ns = monotonic_ns()
+            if isinstance(message, bytes) and traffic_budget.finish.forwarded_down(
+                message, received, traffic_budget.last_downlink_ns
+            ):
+                # A terminal ACK has already reached the downstream transport.
+                # Finish via the same cleanup and close path used on upstream EOF.
+                return
 
     async def _watch_authorization(self, lease: Dict[str, Any]) -> None:
         interval = max(2.0, float(self.settings.realtime_voice_auth_recheck_seconds))

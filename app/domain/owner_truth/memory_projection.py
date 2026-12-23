@@ -274,6 +274,7 @@ def restore_persisted_ready_memory_projection(
     checkpoint: str,
     rights_snapshot: OwnerTruthProjectionRightsSnapshot | None = None,
     memory_revision: int = 0,
+    selection_only: bool = False,
 ) -> dict[str, Any]:
     """Restore a transactionally fenced persisted projection for normal reads.
 
@@ -322,12 +323,19 @@ def restore_persisted_ready_memory_projection(
             raise OwnerTruthMemoryProjectionError(
                 "persisted projection contains duplicate current memories"
             )
-        if not isinstance(entry.get("content"), Mapping):
-            raise OwnerTruthMemoryProjectionError("persisted projection content must be an object")
-        if not isinstance(entry.get("evidenceRefs"), list):
-            raise OwnerTruthMemoryProjectionError(
-                "persisted projection evidenceRefs must be a list"
-            )
+        if selection_only:
+            # Only the citation-only database read can supply this proof.
+            # Fail closed on SQL NULL, wrong types or a mixed/full entry.
+            if (entry.pop("payload_shape_valid", None) is not True
+                    or "content" in entry or "evidenceRefs" in entry):
+                raise OwnerTruthMemoryProjectionError("invalid projection selection payload")
+        else:
+            if not isinstance(entry.get("content"), Mapping):
+                raise OwnerTruthMemoryProjectionError("persisted projection content must be an object")
+            if not isinstance(entry.get("evidenceRefs"), list):
+                raise OwnerTruthMemoryProjectionError(
+                    "persisted projection evidenceRefs must be a list"
+                )
         citation = entry.get("citation")
         if (
             not isinstance(citation, Mapping)

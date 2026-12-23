@@ -372,12 +372,13 @@ class PostgresOwnerTruthMemorySearchDocumentProjectionRepository:
     ) -> OwnerTruthSearchDocumentProjection | None:
         cursor.execute(
             """
-            SELECT memory_id, memory_version_id, content_hash,
+            SELECT memory_id::text AS memory_id, memory_version_id::text AS memory_version_id,
+                content_hash,
                 content_schema_version, memory_kind, perspective_type,
                 sensitivity, search_text, structured_terms, text_was_truncated
-            FROM owner_truth.search_documents
+            FROM owner_truth.search_documents AS doc
             WHERE vault_id = %s AND authority_epoch = %s
-            ORDER BY memory_version_id ASC
+            ORDER BY doc.memory_version_id ASC
             """,
             (projection.vault_id, projection.authority_epoch),
         )

@@ -57,6 +57,35 @@ class _NoLegacyMemoryReadStore(InMemoryStore):
 
 
 class OwnerTruthContextAuthorityTests(unittest.TestCase):
+    def test_filtered_trace_copies_plain_rows_without_generic_deepcopy(self):
+        row = dict(memoryId="m", rank=None, sourceRef={"sourceVersion": 1},
+                   citation={"memoryId": "m", "active": True}, reason="query_not_matched")
+        with patch("app.services.context_packet.deepcopy", side_effect=AssertionError("full row deepcopy")):
+            copy, = ContextPacketBuilder._owner_truth_context_items([row], field="filteredContext")
+        self.assertEqual(copy, row)
+        copy["sourceRef"]["sourceVersion"] = 2
+        row["citation"]["active"] = False
+        self.assertEqual(row["sourceRef"]["sourceVersion"], 1)
+        self.assertTrue(copy["citation"]["active"])
+
+    def test_filtered_trace_keeps_unknown_nested_fields_and_aliases_isolated(self):
+        shared = {"sourceVersion": 1}
+        complex_value = [{"flags": ["old"]}]
+        for row in [{"citation": shared, "sourceRef": shared},
+                    {"unknown": complex_value, "citation": {"info": complex_value}}]:
+            copy, = ContextPacketBuilder._owner_truth_context_items([row], field="filteredContext")
+            self.assertEqual(copy, row)
+            if "unknown" in copy:
+                self.assertIs(copy["unknown"], copy["citation"]["info"])
+                copy["unknown"][0]["flags"].append("new")
+                self.assertEqual(complex_value[0]["flags"], ["old"])
+            else:
+                self.assertIs(copy["sourceRef"], copy["citation"])
+                copy["citation"]["sourceVersion"] = 2
+                self.assertEqual(shared["sourceVersion"], 1)
+        with self.assertRaises(ValueError):
+            ContextPacketBuilder._owner_truth_context_items([None], field="filteredContext")
+
     def setUp(self) -> None:
         self.owner_id = "owner-context-authority"
         self.context = OwnerTruthCommandContext(
@@ -236,6 +265,66 @@ class OwnerTruthContextAuthorityTests(unittest.TestCase):
         self.assertEqual(packet["contextAuthority"]["retrievalOutcome"], "grounded")
         self.assertEqual(packet["contextAuthority"]["candidateLimit"], 20)
         self.assertEqual(packet["contextAuthority"]["selectedLimit"], 8)
+
+    def test_slow_selection_reports_only_timings_and_keeps_retrieval_nested(self) -> None:
+        self._activate_memory(
+            kind=MemoryKind.EXPERIENCE, content={"summary": "父亲修好自行车。"}
+        )
+        self._rebuild_projection()
+        with patch(
+            "app.services.owner_truth_context_materialization.monotonic_ns",
+            side_effect=[0, 810_000_000, 820_000_000, 1_110_000_000, 1_170_000_000],
+        ), self.assertLogs("app.services.owner_truth_context_materialization", "WARNING") as logs:
+            result = self.authority.materialize(
+                context=self.context, payload={"query": "自行车"}
+            )
+        self.assertEqual(len(result["selectedContext"]), 1)
+        self.assertEqual(len(logs.records), 1)
+        self.assertEqual(
+            logs.records[0].getMessage(),
+            "echoContextSlow totalMs=1170 selectionMs=810 "
+            f"withinSelectionSearchMs={result['retrieval']['latencyMs']} "
+            "projectionRecheckMs=290 remainingMs=70",
+        )
+
+    def test_packet_edits_cannot_change_citation_proofs_or_the_next_request(self) -> None:
+        selected = self._activate_memory(
+            kind=MemoryKind.EXPERIENCE,
+            content={"summary": "父亲修好自行车后带我去公园散步。"},
+        )
+        filtered = self._activate_memory(
+            kind=MemoryKind.KNOWLEDGE,
+            content={"claim": "夏天的海边总有温暖的风。"},
+        )
+        self._rebuild_projection()
+
+        def build():
+            return self.authority.build_packet_with_materialization(
+                context=self.context,
+                payload={
+                    "userId": self.owner_id,
+                    "intent": "echo_chat",
+                    "query": "请陪我回忆父亲修自行车的那段时光",
+                    "personaScope": "personal",
+                    "digitalHumanId": self.owner_id,
+                },
+            )
+
+        packet, proof = build()
+        for key, expected in (("selectedContext", selected), ("filteredContext", filtered)):
+            self.assertEqual(len(packet[key]), 1)
+            packet[key][0]["citation"]["sourceId"] = "changed"
+            packet[key][0]["sourceRef"]["sourceVersion"] = -1
+            self.assertEqual(proof[key][0]["citation"]["sourceId"], expected.source_id)
+            self.assertEqual(proof[key][0]["sourceRef"]["sourceVersion"], 1)
+            proof[key][0]["citation"].clear()
+            proof[key][0]["sourceRef"].clear()
+
+        again, fresh = build()
+        self.assertEqual(fresh["materializationHash"], proof["materializationHash"])
+        self.assertEqual(again["selectedContext"][0]["citation"]["sourceId"], selected.source_id)
+        self.assertEqual(again["filteredContext"][0]["citation"]["sourceId"], filtered.source_id)
+        self.assertNotIn(filtered.content["claim"], again["generationContext"]["text"])
 
     def test_context_authority_caps_candidates_at_twenty_and_final_context_at_eight(self) -> None:
         for index in range(25):

@@ -19,7 +19,7 @@ import logging
 import re
 import socket
 import sys
-from time import perf_counter, sleep
+from time import monotonic, perf_counter, sleep
 from typing import Any, Callable, Mapping, Optional, Protocol
 
 import httpx
@@ -73,6 +73,7 @@ from app.services.owner_truth_live_memory_support import (
     LIVE_MEMORY_SUPPORT_VALIDATOR_VERSION,
     build_live_memory_evidence_catalog,
     validate_live_memory_support,
+    validate_live_memory_support_with_coverage,
 )
 from app.services.owner_truth_live_memory_contract_errors import (
     LiveMemoryContractFailure,
@@ -683,11 +684,20 @@ class ModelAssistedOwnerTruthLiveConversationExtractor:
         if lease is None:
             return {"status": "idle", "reason": "noPlannedLiveMemoryUnit"}
 
-        snapshot = self._run_repository.snapshot(lease.plan.run_id) or {}
-        recovery = any(
-            item.get("unitId") == lease.plan.unit_id
-            for item in snapshot.get("attempts") or []
-        )
+        has_unit_attempt = getattr(self._run_repository, "has_unit_attempt", None)
+        if callable(has_unit_attempt):
+            recovery = has_unit_attempt(
+                run_id=lease.plan.run_id,
+                unit_id=lease.plan.unit_id,
+            )
+            if not isinstance(recovery, bool):
+                raise TypeError("has_unit_attempt must return a bool")
+        else:
+            snapshot = self._run_repository.snapshot(lease.plan.run_id) or {}
+            recovery = any(
+                item.get("unitId") == lease.plan.unit_id
+                for item in snapshot.get("attempts") or []
+            )
         chunk = [dict(turn) for turn in lease.turns]
         try:
             validated, required, excluded, fragment_coverage = self._organize_validate_fragment(
@@ -850,7 +860,7 @@ class ModelAssistedOwnerTruthLiveConversationExtractor:
                 retry_context=None,
                 stage_reporter=None,
             )
-            validated = validate_live_memory_support(
+            validated, effective_assessments = validate_live_memory_support_with_coverage(
                 turns=chunk,
                 memories=memories,
                 review=review,
@@ -880,13 +890,13 @@ class ModelAssistedOwnerTruthLiveConversationExtractor:
         coverage = {
             "requiredUserTurnIndices": sorted(
                 int(item["turnIndex"])
-                for item in review.get("turnAssessments") or []
+                for item in effective_assessments
                 if isinstance(item.get("turnIndex"), int)
                 and item.get("speechAct") in fact_acts
             ),
             "excludedUserTurnIndices": sorted(
                 int(item["turnIndex"])
-                for item in review.get("turnAssessments") or []
+                for item in effective_assessments
                 if isinstance(item.get("turnIndex"), int)
                 and item.get("speechAct") not in fact_acts
             ),
@@ -1846,7 +1856,7 @@ class ModelAssistedOwnerTruthLiveConversationExtractor:
                 review.pop("_providerFinishReason", "stop") or "stop"
             )
             support_usage = review.pop("_providerUsage", None)
-            validated = validate_live_memory_support(
+            validated, effective_assessments = validate_live_memory_support_with_coverage(
                 turns=chunk,
                 memories=chunk_memories,
                 review=review,
@@ -1888,7 +1898,7 @@ class ModelAssistedOwnerTruthLiveConversationExtractor:
         required: set[int] = set()
         excluded: set[int] = set()
         assessment_by_index: dict[int, str] = {}
-        for assessment in review.get("turnAssessments") or []:
+        for assessment in effective_assessments:
             index = assessment.get("turnIndex")
             if not isinstance(index, int):
                 continue
@@ -2062,7 +2072,7 @@ class ModelAssistedOwnerTruthLiveConversationExtractor:
                     stage_reporter=stage_reporter,
                     prepared_request=prepared_support,
                 )
-                chunk_validated = validate_live_memory_support(
+                chunk_validated, effective_assessments = validate_live_memory_support_with_coverage(
                     turns=chunk,
                     memories=chunk_memories,
                     review=review,
@@ -2089,7 +2099,7 @@ class ModelAssistedOwnerTruthLiveConversationExtractor:
                         json.dumps(review, ensure_ascii=False, sort_keys=True).encode("utf-8")
                     ).hexdigest(),
                 )
-            for assessment in review.get("turnAssessments") or []:
+            for assessment in effective_assessments:
                 index = assessment.get("turnIndex")
                 act = assessment.get("speechAct")
                 if isinstance(index, int):
@@ -2115,14 +2125,14 @@ class ModelAssistedOwnerTruthLiveConversationExtractor:
                     coverage={
                         "requiredUserTurnIndices": sorted(
                             int(assessment["turnIndex"])
-                            for assessment in review.get("turnAssessments") or []
+                            for assessment in effective_assessments
                             if isinstance(assessment.get("turnIndex"), int)
                             and assessment.get("speechAct")
                             in {"assertion", "correction", "timeSupplement"}
                         ),
                         "excludedUserTurnIndices": sorted(
                             int(assessment["turnIndex"])
-                            for assessment in review.get("turnAssessments") or []
+                            for assessment in effective_assessments
                             if isinstance(assessment.get("turnIndex"), int)
                             and assessment.get("speechAct")
                             not in {"assertion", "correction", "timeSupplement"}
@@ -4431,6 +4441,158 @@ def _worker_result_dedupe_key(
     return status, str(payload.get("reason") or "")
 
 
+def _should_followup_after_live_preorganization(payload: Mapping[str, Any]) -> bool:
+    """Allow one immediate follow-up after an unclaimed live unit preorganization."""
+
+    if not isinstance(payload, Mapping):
+        return False
+    if (
+        payload.get("jobId") is not None
+        or payload.get("operationId") is not None
+        or payload.get("attempt") is not None
+        or payload.get("jobType") is not None
+    ):
+        return False
+    if payload.get("status") != "completed":
+        return False
+    if payload.get("reason") != "liveMemoryUnitPreorganized":
+        return False
+    live_preorganization = payload.get("livePreorganization")
+    if not isinstance(live_preorganization, Mapping):
+        return False
+    if live_preorganization.get("status") != "completed":
+        return False
+    if live_preorganization.get("reason") != "liveMemoryUnitPreorganized":
+        return False
+    if "privateThemeDraft" in live_preorganization:
+        private_draft = live_preorganization.get("privateThemeDraft")
+        if (
+            not isinstance(private_draft, Mapping)
+            or private_draft.get("status") != "completed"
+            or private_draft.get("reason") != "privateThemeDraftSaved"
+        ):
+            return False
+    return True
+
+
+_LIVE_CLOSE_WAKEUP_MIN_POLL_SECONDS = 1.0
+_LIVE_CLOSE_WAKEUP_PROBE_OFFSETS_SECONDS = (0.25, 0.75, 1.25)
+_LIVE_CLOSE_WAKEUP_MIN_REMAINING_SECONDS = 0.25
+_LIVE_CLOSE_WAKEUP_COOLDOWN_SECONDS = 2.0
+_LIVE_CLOSE_WAKEUP_FAILURE_BACKOFF_SECONDS = 10.0
+_LIVE_CLOSE_WAKEUP_STATEMENT_TIMEOUT_MS = 150
+_LIVE_CLOSE_WAKEUP_LOOKBACK_SECONDS = 5.0
+
+
+@dataclass
+class _LiveCloseWakeupState:
+    next_probe_allowed_at: float = 0.0
+    disabled: bool = False
+
+
+def _store_supports_live_close_wakeup_probe(store: Any) -> bool:
+    return callable(getattr(store, "request_unit_of_work", None)) and callable(
+        getattr(store, "owner_truth_live_recovery_repository", None)
+    )
+
+
+def _is_truly_idle_for_live_close_wakeup(payload: Mapping[str, Any]) -> bool:
+    if not isinstance(payload, Mapping):
+        return False
+    if (
+        payload.get("jobId") is not None
+        or payload.get("operationId") is not None
+        or payload.get("attempt") is not None
+        or payload.get("jobType") is not None
+    ):
+        return False
+    if payload.get("status") != "idle":
+        return False
+    if payload.get("reason") != "noEligibleCandidateExtractionJob":
+        return False
+    live_preorganization = payload.get("livePreorganization")
+    if not isinstance(live_preorganization, Mapping):
+        return False
+    if live_preorganization.get("status") != "idle":
+        return False
+    if live_preorganization.get("reason") == "livePreorganizationNotConfigured":
+        return False
+    return True
+
+
+def _probe_live_close_ready(store: Any) -> tuple[bool, bool]:
+    """Run one bounded read-only probe without holding a connection during sleep."""
+
+    with store.request_unit_of_work(
+        correlation_id="live-recovery-wakeup-probe",
+        command_id="live-recovery-wakeup-probe",
+    ):
+        repository = store.owner_truth_live_recovery_repository()
+        probe = getattr(repository, "has_due_ready_recovery", None)
+        if not callable(probe):
+            return False, False
+        result = probe(
+            lookback_seconds=_LIVE_CLOSE_WAKEUP_LOOKBACK_SECONDS,
+            statement_timeout_ms=_LIVE_CLOSE_WAKEUP_STATEMENT_TIMEOUT_MS,
+        )
+        return result is True, True
+
+
+def _sleep_with_live_close_wakeup(
+    *,
+    store: Any,
+    poll_seconds: float,
+    drain_controller: WorkerDrainController,
+    state: _LiveCloseWakeupState,
+) -> bool:
+    """Sleep up to poll_seconds while bounding probes, wakeups, and slow probes."""
+
+    remaining = float(poll_seconds)
+    previous_offset = 0.0
+    for offset in _LIVE_CLOSE_WAKEUP_PROBE_OFFSETS_SECONDS:
+        if remaining <= 0.0 or drain_controller.stop_requested or state.disabled:
+            break
+        step = offset - previous_offset
+        if remaining - step < _LIVE_CLOSE_WAKEUP_MIN_REMAINING_SECONDS:
+            break
+        previous_offset = offset
+        sleep_started = monotonic()
+        sleep(step)
+        sleep_elapsed = max(0.0, monotonic() - sleep_started)
+        remaining = max(0.0, remaining - max(sleep_elapsed, step))
+        if remaining <= 0.0 or drain_controller.stop_requested:
+            return False
+        probe_started = monotonic()
+        try:
+            found, supported = _probe_live_close_ready(store)
+        except Exception:
+            probe_finished = monotonic()
+            remaining = max(0.0, remaining - max(0.0, probe_finished - probe_started))
+            state.next_probe_allowed_at = (
+                probe_finished + _LIVE_CLOSE_WAKEUP_FAILURE_BACKOFF_SECONDS
+            )
+            break
+        probe_finished = monotonic()
+        probe_elapsed = max(0.0, probe_finished - probe_started)
+        remaining = max(0.0, remaining - probe_elapsed)
+        if not supported:
+            state.disabled = True
+            break
+        if found:
+            state.next_probe_allowed_at = (
+                probe_finished + _LIVE_CLOSE_WAKEUP_COOLDOWN_SECONDS
+            )
+            return True
+        if probe_elapsed >= _LIVE_CLOSE_WAKEUP_STATEMENT_TIMEOUT_MS / 1000.0:
+            state.next_probe_allowed_at = (
+                probe_finished + _LIVE_CLOSE_WAKEUP_FAILURE_BACKOFF_SECONDS
+            )
+            break
+    if remaining > 0.0 and not drain_controller.stop_requested:
+        sleep(remaining)
+    return False
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     args = _parser().parse_args(argv)
     settings = Settings.from_env()
@@ -4454,7 +4616,12 @@ def main(argv: Optional[list[str]] = None) -> int:
                 else settings.owner_truth_worker_poll_seconds
             ),
         )
+        live_recovery_enabled = bool(
+            getattr(settings, "owner_truth_live_recovery_enabled", False)
+        )
         last_result_key: tuple[str, str] | None = None
+        immediate_followup_used = False
+        wakeup_state = _LiveCloseWakeupState()
         try:
             while True:
                 payload = worker.run_once()
@@ -4476,7 +4643,44 @@ def main(argv: Optional[list[str]] = None) -> int:
                         )
                     )
                     return 0
-                sleep(poll_seconds)
+                if (
+                    live_recovery_enabled
+                    and not immediate_followup_used
+                    and _should_followup_after_live_preorganization(payload)
+                ):
+                    immediate_followup_used = True
+                    continue
+                was_followup_turn = immediate_followup_used
+                immediate_followup_used = False
+                if (
+                    live_recovery_enabled
+                    and not was_followup_turn
+                    and not wakeup_state.disabled
+                    and poll_seconds >= _LIVE_CLOSE_WAKEUP_MIN_POLL_SECONDS
+                    and _store_supports_live_close_wakeup_probe(store)
+                    and _is_truly_idle_for_live_close_wakeup(payload)
+                    and monotonic() >= wakeup_state.next_probe_allowed_at
+                ):
+                    _sleep_with_live_close_wakeup(
+                        store=store,
+                        poll_seconds=poll_seconds,
+                        drain_controller=drain_controller,
+                        state=wakeup_state,
+                    )
+                    if drain_controller.stop_requested:
+                        print(
+                            json.dumps(
+                                {
+                                    "mode": "run",
+                                    "status": "drained",
+                                    "reason": "workerShutdownRequested",
+                                },
+                                sort_keys=True,
+                            )
+                        )
+                        return 0
+                else:
+                    sleep(poll_seconds)
         except KeyboardInterrupt:
             return 0
     finally:

@@ -1624,6 +1624,34 @@ class PostgresLiveLongMemoryRepository:
                 (run["id"],),
             )
 
+    def has_unit_attempt(self, *, run_id: str, unit_id: str) -> bool:
+        with self._cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM owner_truth.live_memory_provider_attempts
+                    WHERE run_id = %s AND unit_id = %s
+                ) AS has_attempt
+                """,
+                (run_id, unit_id),
+            )
+            row = cursor.fetchone()
+            if row is None:
+                raise LiveLongMemoryConflict("Live memory attempt lookup returned no row")
+            if isinstance(row, Mapping):
+                if "has_attempt" not in row:
+                    raise LiveLongMemoryConflict("Live memory attempt lookup missing has_attempt")
+                value = row["has_attempt"]
+            else:
+                try:
+                    value = row[0]
+                except (IndexError, TypeError) as exc:
+                    raise LiveLongMemoryConflict("Live memory attempt lookup returned invalid row") from exc
+            if not isinstance(value, bool):
+                raise LiveLongMemoryConflict("Live memory attempt lookup returned non-boolean value")
+            return value
+
     def snapshot(self, run_id: str) -> Mapping[str, Any] | None:
         with self._cursor() as cursor:
             cursor.execute("SELECT * FROM owner_truth.live_memory_runs WHERE id = %s", (run_id,))
@@ -1774,6 +1802,25 @@ class StoreBackedLiveLongMemoryRepository:
     def record_unit_failure(self, **values: Any) -> None: self._call("record_unit_failure", **values)
     def freeze_manifest(self, manifest: LiveLongMemoryManifest) -> Mapping[str, Any]: return self._call("freeze_manifest", manifest)
     def mark_published(self, **values: Any) -> None: self._call("mark_published", **values)
+
+    def has_unit_attempt(self, *, run_id: str, unit_id: str) -> bool:
+        with self._store.request_unit_of_work(
+            correlation_id=f"live-long-memory-{run_id or 'coordination'}",
+            command_id=f"liveLongMemory:has_unit_attempt:{run_id or 'coordination'}",
+        ):
+            repository = self._store.owner_truth_live_long_memory_repository()
+            checker = getattr(repository, "has_unit_attempt", None)
+            if callable(checker):
+                value = checker(run_id=run_id, unit_id=unit_id)
+                if not isinstance(value, bool):
+                    raise TypeError("has_unit_attempt must return a bool")
+                return value
+            snapshot = repository.snapshot(run_id) or {}
+            return any(
+                item.get("unitId") == unit_id
+                for item in snapshot.get("attempts") or []
+            )
+
     def snapshot(self, run_id: str) -> Mapping[str, Any] | None: return self._call("snapshot", run_id)
 
 

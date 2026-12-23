@@ -280,6 +280,28 @@ class OwnerTruthMemorySearchTests(unittest.TestCase):
                 query="x" * (OWNER_TRUTH_MEMORY_SEARCH_MAX_QUERY_CHARACTERS + 1),
             )
 
+    def test_term_skipping_preserves_structured_and_text_counts(self) -> None:
+        from app.domain.owner_truth.search_documents import (
+            _deterministic_query_terms, build_owner_truth_memory_search_query_plan,
+            search_owner_truth_documents,
+        )
+        for query, text, fields in (
+            ("春天春天春", "春天春天春天春天", ("春天春", "春天春天春")),
+            ("冬天", "没有", ("冬天", "冬天冬天")),
+            ("夏天", "夏天夏天", ("夏", "天")),
+            ("秋天", "没有", ("秋", "天")),
+            ("灯火", "灯", ("火",)),
+            ("年轮", "年轮", ()),
+        ):
+            doc = replace(self.search_projection.documents[0], search_text=text,
+                          structured_terms=tuple(sorted(fields)))
+            projection = replace(self.search_projection, documents=(doc,))
+            plan = build_owner_truth_memory_search_query_plan(projection=projection, query=query, limit=1)
+            hits = search_owner_truth_documents(projection=projection, query_plan=plan)
+            expected = sum(text.count(t) + sum(t in field for field in fields)
+                           for t in (query, *_deterministic_query_terms(query)))
+            self.assertEqual([hit.match_count for hit in hits], [expected] if expected else [])
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

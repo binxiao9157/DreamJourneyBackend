@@ -751,7 +751,12 @@ def search_owner_truth_documents(
         raise OwnerTruthMemorySearchReadError("QueryPlan does not match the current projection")
     scored: list[tuple[int, int, OwnerTruthSearchDocument, str]] = []
     query = query_plan.normalized_query
-    query_terms = _deterministic_query_terms(query)
+    # Most documents share no prefix with most query terms. A missing
+    # first character rules out its whole bucket, independently per field.
+    # Keep full-query scoring and every original non-overlapping count.
+    terms_by_initial: dict[str, list[tuple[str, int]]] = {}
+    for term in _deterministic_query_terms(query):
+        terms_by_initial.setdefault(term[:1], []).append((term, min(len(term), 8) ** 2))
     required_evidence_markers = _query_required_evidence_markers(query)
     for document in projection.documents:
         if required_evidence_markers and not _document_contains_any_marker(
@@ -765,14 +770,21 @@ def search_owner_truth_documents(
         text_match_count = document.search_text.count(query)
         term_score = 0
         term_match_count = 0
-        for term in query_terms:
-            structured_hits = sum(1 for value in document.structured_terms if term in value)
-            text_hits = document.search_text.count(term)
-            if structured_hits == 0 and text_hits == 0:
+        # A miss in the joined string proves absence in every field. For
+        # possible hits count original fields, never matches across boundaries.
+        structured_text = "\n".join(document.structured_terms)
+        for initial, terms in terms_by_initial.items():
+            in_text = initial in document.search_text
+            in_fields = initial in structured_text
+            if not (in_text or in_fields):
                 continue
-            weight = min(len(term), 8) ** 2
-            term_score += (structured_hits * 5 + text_hits) * weight
-            term_match_count += structured_hits + text_hits
+            for term, weight in terms:
+                structured_hits = 0
+                if in_fields and term in structured_text:
+                    structured_hits = sum(1 for value in document.structured_terms if term in value)
+                text_hits = document.search_text.count(term) if in_text else 0
+                term_score += (structured_hits * 5 + text_hits) * weight
+                term_match_count += structured_hits + text_hits
         if structured_match_count == 0 and text_match_count == 0 and term_match_count == 0:
             continue
         match_count = structured_match_count + text_match_count + term_match_count

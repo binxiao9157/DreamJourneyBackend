@@ -10,6 +10,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
+import math
 from typing import Any, Mapping, Sequence
 from uuid import UUID, uuid5
 
@@ -536,13 +537,99 @@ class PostgresLiveRecoveryRepository:
         if type(limit) is not int or not 1 <= limit <= 64:
             raise LiveRecoveryConflict('invalidScanLimit')
         with self._cursor() as cur:
-            cur.execute("""SELECT r.*, s.product_session_id FROM owner_truth.live_recovery_sessions r
+            ready_rows = []
+            if limit >= 2:
+                ready_limit = limit // 2
+                ready_window_start = now - timedelta(seconds=60)
+                cur.execute("""WITH recent_due AS MATERIALIZED (
+                        SELECT r.session_id
+                        FROM owner_truth.live_recovery_sessions r
+                        WHERE r.next_scan_at >= %s
+                          AND r.next_scan_at <= %s
+                        ORDER BY r.next_scan_at DESC, r.session_id DESC
+                        LIMIT 32
+                    )
+                    SELECT r.*, s.product_session_id
+                    FROM recent_due c
+                    JOIN owner_truth.live_recovery_sessions r ON r.session_id = c.session_id
+                    JOIN owner_truth.vaults v ON v.vault_id = r.vault_id
+                    JOIN owner_truth.interview_sessions s ON s.id = r.session_id
+                    WHERE r.next_scan_at >= %s
+                      AND r.next_scan_at <= %s
+                      AND r.protocol = %s
+                      AND v.authority_epoch = r.authority_epoch
+                      AND v.owner_subject_id = r.owner_subject_id
+                      AND v.status = 'active'
+                      AND s.vault_id = r.vault_id
+                      AND s.owner_subject_id = r.owner_subject_id
+                      AND s.authority_epoch = r.authority_epoch
+                      AND (
+                          (
+                              r.coordinates->'state' = '"frozen"'::jsonb
+                              AND r.coordinates->'pendingSnapshot' = 'true'::jsonb
+                          )
+                          OR CASE
+                              WHEN r.coordinates->'state' = '"repairing"'::jsonb
+                                   AND jsonb_typeof(r.coordinates->'finalSequence') = 'number'
+                                   AND (r.coordinates->>'finalSequence') ~ '^(0|[1-9][0-9]{0,4})$'
+                                   AND jsonb_typeof(r.coordinates->'messages') = 'object'
+                                  THEN (
+                                      CASE
+                                          WHEN (r.coordinates->>'finalSequence')::bigint <= 10000
+                                              THEN (
+                                                  SELECT COUNT(*) = (r.coordinates->>'finalSequence')::bigint
+                                                      AND COALESCE(BOOL_AND(
+                                                          CASE
+                                                              WHEN k ~ '^[1-9][0-9]{0,4}$'
+                                                                  THEN k::bigint <= (r.coordinates->>'finalSequence')::bigint
+                                                              ELSE FALSE
+                                                          END
+                                                      ), TRUE)
+                                                  FROM jsonb_object_keys(r.coordinates->'messages') AS k
+                                              )
+                                          ELSE FALSE
+                                      END
+                                  )
+                              ELSE FALSE
+                          END
+                      )
+                    ORDER BY r.next_scan_at, r.session_id
+                    FOR UPDATE OF r SKIP LOCKED
+                    LIMIT %s""",
+                    (ready_window_start, now, ready_window_start, now, PROTOCOL, ready_limit))
+                ready_rows = cur.fetchall()
+            remaining_limit = limit - len(ready_rows)
+            exclude_ids = [row['session_id'] for row in ready_rows]
+            exclude_sql = " AND r.session_id <> ALL(%s::uuid[])" if exclude_ids else ""
+            params = (now, exclude_ids, remaining_limit) if exclude_ids else (now, remaining_limit)
+            cur.execute(f"""SELECT r.*, s.product_session_id FROM owner_truth.live_recovery_sessions r
                 JOIN owner_truth.vaults v ON v.vault_id=r.vault_id
                 JOIN owner_truth.interview_sessions s ON s.id=r.session_id
                 WHERE r.next_scan_at <= %s AND v.authority_epoch=r.authority_epoch
-                  AND v.owner_subject_id=r.owner_subject_id AND v.status='active'
-                ORDER BY r.next_scan_at,r.session_id FOR UPDATE OF r SKIP LOCKED LIMIT %s""", (now,limit))
-            rows = cur.fetchall()
+                  AND v.owner_subject_id=r.owner_subject_id AND v.status='active'{exclude_sql}
+                  AND NOT EXISTS (
+                      SELECT 1 FROM (
+                          SELECT id, revision, snapshot_hash, state
+                          FROM owner_truth.live_recovery_snapshots
+                          WHERE session_id = r.session_id ORDER BY revision DESC LIMIT 1
+                      ) p
+                      WHERE r.coordinates->'state' = '"frozen"'::jsonb
+                        AND r.coordinates->'pendingSnapshot' = 'false'::jsonb
+                        AND jsonb_typeof(r.coordinates->'snapshots') = 'array'
+                        AND to_jsonb(p.id::text) = (r.coordinates->'snapshots'->(-1))->'snapshotId'
+                        AND to_jsonb(p.revision) = (r.coordinates->'snapshots'->(-1))->'revision'
+                        AND to_jsonb(p.snapshot_hash::text) = (r.coordinates->'snapshots'->(-1))->'hash'
+                        AND p.state IN ('published', 'noChange')
+                        AND NOT EXISTS (SELECT 1 FROM owner_truth.live_recovery_snapshots other
+                            WHERE other.session_id = r.session_id AND other.state IN ('pending', 'failed'))
+                        AND EXISTS (SELECT 1 FROM owner_truth.live_memory_runs run
+                            WHERE run.product_session_id = s.product_session_id AND run.vault_id = r.vault_id
+                              AND run.owner_subject_id = r.owner_subject_id AND run.authority_epoch = r.authority_epoch
+                              AND to_jsonb(run.capture_generation) = r.coordinates->'generation'
+                              AND run.source_id IS NULL AND run.state = 'published')
+                  )
+                ORDER BY r.next_scan_at,r.session_id FOR UPDATE OF r SKIP LOCKED LIMIT %s""", params)
+            rows = ready_rows + cur.fetchall()
             changes = []
             for row in rows:
                 record = row['coordinates']
@@ -574,6 +661,130 @@ class PostgresLiveRecoveryRepository:
                                 'plannedTail':unit is not None, 'state':updated['state'],
                                 'plannerFailure':updated.get('firstPlannerFailure', {}).get('code')})
             return changes
+
+    def has_due_ready_recovery(
+        self,
+        *,
+        now=None,
+        lookback_seconds: float = 5.0,
+        limit: int = 16,
+        statement_timeout_ms: int = 150,
+    ) -> bool:
+        """Bounded read-only probe for a recently ready close or late repair.
+
+        Uses both lower and upper bounds on next_scan_at to avoid historical rows,
+        loads no transcript bodies, acquires no row locks, and scopes
+        statement_timeout to this probe without altering the caller or pool.
+        """
+        now = now or datetime.now(timezone.utc)
+        if now.tzinfo is None:
+            raise LiveRecoveryConflict('timezoneRequired')
+        if (
+            isinstance(lookback_seconds, bool)
+            or not isinstance(lookback_seconds, (int, float))
+            or not math.isfinite(lookback_seconds)
+            or not 0 < float(lookback_seconds) <= 60.0
+        ):
+            raise LiveRecoveryConflict('invalidProbeLookback')
+        if type(limit) is not int or not 1 <= limit <= 32:
+            raise LiveRecoveryConflict('invalidProbeLimit')
+        if type(statement_timeout_ms) is not int or not 1 <= statement_timeout_ms <= 5000:
+            raise LiveRecoveryConflict('invalidProbeTimeout')
+        since = now - timedelta(seconds=float(lookback_seconds))
+        with self._cursor() as cur:
+            with self.connection.transaction():
+                cur.execute("SELECT current_setting('statement_timeout') AS previous_timeout")
+                setting_row = cur.fetchone()
+                previous_timeout = (
+                    str(setting_row['previous_timeout'])
+                    if setting_row is not None and setting_row.get('previous_timeout') is not None
+                    else '0'
+                )
+                cur.execute(
+                    """SELECT set_config(
+                        'statement_timeout',
+                        CASE
+                            WHEN current_setting('statement_timeout')::interval > interval '0'
+                                AND current_setting('statement_timeout')::interval < t.cap::interval
+                                THEN current_setting('statement_timeout')
+                            ELSE t.cap
+                        END,
+                        true
+                    )
+                    FROM (SELECT %s::text AS cap) t""",
+                    (f'{statement_timeout_ms}ms',),
+                )
+                cur.execute(
+                    """WITH candidates AS (
+                        SELECT r.session_id, r.vault_id, r.owner_subject_id,
+                               r.authority_epoch, r.coordinates
+                        FROM owner_truth.live_recovery_sessions r
+                        WHERE r.next_scan_at >= %s
+                          AND r.next_scan_at <= %s
+                          AND r.protocol = %s
+                          AND r.publication_authorization IS NOT NULL
+                          AND r.publication_authorization->>'feature' = 'ownerTruthCandidateReview'
+                          AND (
+                              (
+                                  r.coordinates->'state' = '"frozen"'::jsonb
+                                  AND r.coordinates->'pendingSnapshot' = 'true'::jsonb
+                              )
+                              OR (
+                                  r.coordinates->'state' = '"repairing"'::jsonb
+                                  AND jsonb_typeof(r.coordinates->'finalSequence') = 'number'
+                                  AND (r.coordinates->>'finalSequence') ~ '^(0|[1-9][0-9]{0,4})$'
+                                  AND jsonb_typeof(r.coordinates->'messages') = 'object'
+                              )
+                          )
+                        ORDER BY r.next_scan_at DESC, r.session_id DESC
+                        LIMIT %s
+                    )
+                    SELECT 1
+                    FROM candidates r
+                    JOIN owner_truth.vaults v ON v.vault_id = r.vault_id
+                    JOIN owner_truth.interview_sessions s ON s.id = r.session_id
+                    WHERE v.authority_epoch = r.authority_epoch
+                      AND v.owner_subject_id = r.owner_subject_id
+                      AND v.status = 'active'
+                      AND s.vault_id = r.vault_id
+                      AND s.owner_subject_id = r.owner_subject_id
+                      AND s.authority_epoch = r.authority_epoch
+                      AND CASE
+                          WHEN r.coordinates->'state' = '"frozen"'::jsonb
+                               AND r.coordinates->'pendingSnapshot' = 'true'::jsonb
+                              THEN TRUE
+                          WHEN r.coordinates->'state' = '"repairing"'::jsonb
+                               AND jsonb_typeof(r.coordinates->'finalSequence') = 'number'
+                               AND (r.coordinates->>'finalSequence') ~ '^(0|[1-9][0-9]{0,4})$'
+                               AND jsonb_typeof(r.coordinates->'messages') = 'object'
+                              THEN (
+                                  CASE
+                                      WHEN (r.coordinates->>'finalSequence')::bigint <= 10000
+                                          THEN (
+                                              SELECT COUNT(*) = (r.coordinates->>'finalSequence')::bigint
+                                                  AND COALESCE(BOOL_AND(
+                                                      CASE
+                                                          WHEN k ~ '^[1-9][0-9]{0,4}$'
+                                                              THEN k::bigint <= (r.coordinates->>'finalSequence')::bigint
+                                                          ELSE FALSE
+                                                      END
+                                                  ), TRUE)
+                                              FROM jsonb_object_keys(r.coordinates->'messages') AS k
+                                          )
+                                      ELSE FALSE
+                                  END
+                              )
+                          ELSE FALSE
+                      END
+                    LIMIT 1""",
+                    (since, now, PROTOCOL, limit),
+                )
+                found = cur.fetchone() is not None
+                cur.execute(
+                    "SELECT set_config('statement_timeout', %s, true)",
+                    (previous_timeout,),
+                )
+                return found
 
 
 LIVE_RECOVERY_SNAPSHOT_JOB = "ownerTruth.live.recoverySnapshot"

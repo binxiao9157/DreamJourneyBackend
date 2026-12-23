@@ -26,6 +26,7 @@ from app.domain.owner_truth.search_documents import (
     OwnerTruthSearchDocumentProjection,
 )
 from app.domain.owner_truth.source_commands import OwnerTruthCommandContext
+from app.services.echo_provider_timing import echo_phase
 
 
 OWNER_TRUTH_MEMORY_SEARCH_HYBRID_RETRIEVAL_MODE = "postgresHybridRrf"
@@ -179,16 +180,18 @@ class OwnerTruthMemorySearchHybridRanker:
             or projection.checkpoint != query_plan.projection_checkpoint
         ):
             raise OwnerTruthMemorySearchReadError("hybrid QueryPlan is stale")
-        embedding = self._provider.embed_query(query=query_plan.normalized_query)
+        with echo_phase("embedding"):
+            embedding = self._provider.embed_query(query=query_plan.normalized_query)
         if embedding.model != self._provider.model:
             raise OwnerTruthMemorySearchHybridUnavailable(
                 "embedding provider returned a different locked model"
             )
-        candidates = repository.search_hybrid(
-            context=context,
-            query_plan=query_plan,
-            query_embedding=embedding,
-        )
+        with echo_phase("hybridQuery"):
+            candidates = repository.search_hybrid(
+                context=context,
+                query_plan=query_plan,
+                query_embedding=embedding,
+            )
         documents = {
             document.memory_version_id: document for document in projection.documents
         }

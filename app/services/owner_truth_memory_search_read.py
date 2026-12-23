@@ -28,6 +28,7 @@ from app.domain.owner_truth.search_documents import (
     search_owner_truth_documents,
 )
 from app.domain.owner_truth.source_commands import OwnerTruthCommandContext
+from app.services.echo_provider_timing import echo_phase
 from app.services.owner_truth_memory_search_projection import (
     OwnerTruthMemorySearchProjectionAccessDenied,
 )
@@ -94,11 +95,12 @@ class OwnerTruthMemorySearchReadService:
                 correlation_id=f"owner-truth-memory-search-read-{context.vault_id}",
                 command_id="ownerTruthMemorySearchRead",
             ):
-                projection = (
-                    self._store.owner_truth_memory_search_document_projection_repository().read(
-                        context=context
+                with echo_phase("documents"):
+                    projection = (
+                        self._store.owner_truth_memory_search_document_projection_repository().read(
+                            context=context
+                        )
                     )
-                )
                 if projection is None:
                     return OwnerTruthMemorySearchReadResult(
                         state="rebuilding",
@@ -113,11 +115,12 @@ class OwnerTruthMemorySearchReadService:
                 )
                 retrieval_mode = OWNER_TRUTH_MEMORY_SEARCH_RETRIEVAL_MODE
                 semantic_ranking_available = False
-                hits = search_owner_truth_documents(
-                    projection=projection,
-                    query_plan=query_plan,
-                    answer_eligible_versions=answer_eligible_versions,
-                )
+                with echo_phase("lexical"):
+                    hits = search_owner_truth_documents(
+                        projection=projection,
+                        query_plan=query_plan,
+                        answer_eligible_versions=answer_eligible_versions,
+                    )
                 if self._hybrid_ranker is not None:
                     hybrid_repository_factory = getattr(
                         self._store,

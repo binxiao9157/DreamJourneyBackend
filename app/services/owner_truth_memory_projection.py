@@ -453,8 +453,17 @@ class PostgresOwnerTruthMemoryProjectionRepository:
             return True
 
     def read(
-        self, *, context: OwnerTruthCommandContext, context_only: bool = False
+        self, *, context: OwnerTruthCommandContext, context_only: bool = False,
+        selection_only: bool = False,
+        selected_versions: frozenset[str] | None = None,
+        citation_check_only: bool = False,
     ) -> dict[str, Any]:
+        if selected_versions is not None and not (context_only and selection_only):
+            raise ValueError("partial bodies require a context metadata read")
+        if citation_check_only and (
+            not (context_only and selection_only) or selected_versions is not None
+        ):
+            raise ValueError("citation check forbids entry bodies and requires selection_only")
         _assert_owner_context(context)
         with self._cursor() as cursor:
             vault = self._active_vault(cursor, context=context, lock=True)
@@ -520,6 +529,7 @@ class PostgresOwnerTruthMemoryProjectionRepository:
                 )
             stored_entries = self._load_stored_entries(
                 cursor,
+                selection_only=selection_only,
                 vault_id=context.vault_id,
                 authority_epoch=authority_epoch,
             )
@@ -534,20 +544,37 @@ class PostgresOwnerTruthMemoryProjectionRepository:
             # Context needs the full semantic groups and the model consistency
             # fields, but never the duplicate biography or formal-memory bodies.
             # Keep both reads, all entries, revision/rights fences and row locks.
-            model_query = (
-                """
+            # Expand the large JSONB object once per read. Keep JSONB types
+            # (including nulls) and lock the original version row as before.
+            if citation_check_only:
+                # Post-answer citation check needs only modelVersion and
+                # memoryCount; never transfer semanticConsolidation to Python.
+                model_query = """
                 SELECT projection_hash, source_hash, model_version, memory_count,
-                    jsonb_build_object(
-                        'modelVersion', payload->'modelVersion',
-                        'memoryCount', payload->'memoryCount',
-                        'semanticConsolidation', payload->'semanticConsolidation'
-                    ) AS payload
+                    (SELECT jsonb_build_object(
+                         'modelVersion', fields."modelVersion",
+                         'memoryCount', fields."memoryCount"
+                     )
+                     FROM jsonb_to_record(payload) AS fields(
+                         "modelVersion" jsonb, "memoryCount" jsonb
+                     )) AS payload
                 """
-                if context_only else
+            elif context_only:
+                model_query = """
+                SELECT projection_hash, source_hash, model_version, memory_count,
+                    (SELECT jsonb_build_object(
+                         'modelVersion', fields."modelVersion",
+                         'memoryCount', fields."memoryCount",
+                         'semanticConsolidation', fields."semanticConsolidation"
+                     )
+                     FROM jsonb_to_record(payload) AS fields(
+                         "modelVersion" jsonb, "memoryCount" jsonb, "semanticConsolidation" jsonb
+                     )) AS payload
                 """
+            else:
+                model_query = """
                 SELECT projection_hash, source_hash, model_version, memory_count, payload
                 """
-            )
             cursor.execute(
                 model_query + """
                 FROM owner_truth.person_memory_projection_versions
@@ -587,17 +614,21 @@ class PostgresOwnerTruthMemoryProjectionRepository:
                     rebuild_reason="personMemoryProjectionUnavailable",
                 )
             try:
-                return restore_persisted_ready_memory_projection(
+                projection = restore_persisted_ready_memory_projection(
                     vault_id=context.vault_id,
                     owner_subject_id=context.owner_subject_id,
                     authority_epoch=authority_epoch,
                     entries=stored_entries,
+                    selection_only=selection_only,
                     person_memory_model=persisted_person_model_payload,
                     rights_snapshot=rights,
                     memory_revision=memory_revision,
                     source_hash=str(checkpoint["source_hash"]),
                     checkpoint=str(checkpoint["projection_hash"]),
                 )
+                if selected_versions is not None:
+                    self._hydrate_context_entries(cursor, projection, selected_versions)
+                return projection
             except OwnerTruthMemoryProjectionError:
                 return build_rebuilding_memory_projection(
                     vault_id=context.vault_id,
@@ -826,26 +857,88 @@ class PostgresOwnerTruthMemoryProjectionRepository:
         )
         return {str(row["memory_id"]) for row in cursor.fetchall()}
 
-    def _load_stored_entries(
-        self,
-        cursor: Any,
-        *,
-        vault_id: str,
-        authority_epoch: int,
-    ) -> tuple[dict[str, Any], ...]:
+    def _hydrate_context_entries(
+        self, cursor: Any, projection: dict[str, Any], selected: frozenset[str],
+    ) -> None:
+        """Read only needed bodies under the same vault/checkpoint/model locks.
+
+        Expand against the second read's groups, never a caller-provided list
+        of supporting records. All entries have already passed metadata, shape
+        and uniqueness checks. Recheck each coordinate again before attaching.
+        """
+        required = set(selected)
+        consolidation = projection["personMemoryModel"].get("semanticConsolidation")
+        if isinstance(consolidation, Mapping):
+            groups = consolidation.get("groups")
+            if not isinstance(groups, list):
+                raise OwnerTruthMemoryProjectionError("invalid semantic groups")
+            for group in groups:
+                ids = group.get("supportingMemoryVersionIds") if isinstance(group, Mapping) else None
+                if not isinstance(ids, list) or not ids or not all(isinstance(v, str) and v.strip() for v in ids):
+                    raise OwnerTruthMemoryProjectionError("invalid semantic support")
+                members = {v.strip() for v in ids}
+                if not members.isdisjoint(selected):
+                    required.update(members)
+        if not required:
+            return
+        pending = {e["memoryVersionId"]: e for e in projection["entries"] if e["memoryVersionId"] in required}
+        if pending.keys() != required:
+            raise OwnerTruthMemoryProjectionError("missing current context version")
         cursor.execute(
             """
             SELECT memory_id, memory_version_id, version_number, source_id,
                 source_version, memory_kind, perspective_type, epistemic_status,
                 sensitivity, content_schema_version, content_hash, payload
             FROM owner_truth.memory_projection_entries
+            WHERE vault_id = %s AND authority_epoch = %s AND memory_version_id = ANY(%s::uuid[])
+            """,
+            (projection["vaultId"], projection["authorityEpoch"], sorted(required)),
+        )
+        for row in cursor.fetchall():
+            body = self._json_object(row.get("payload"), field="projection entry payload")
+            if not isinstance(body.get("content"), Mapping) or not isinstance(body.get("evidenceRefs"), list):
+                raise OwnerTruthMemoryProjectionError("invalid context body")
+            header = self._projection_entry_from_row(row)
+            content, refs = header.pop("content"), header.pop("evidenceRefs")
+            entry = pending.pop(header["memoryVersionId"], None)
+            if entry is None or entry != header:
+                raise OwnerTruthMemoryProjectionError("changed or repeated context version")
+            entry.update(content=content, evidenceRefs=refs)
+        if pending:
+            raise OwnerTruthMemoryProjectionError("incomplete context read")
+
+    def _load_stored_entries(
+        self,
+        cursor: Any,
+        *,
+        vault_id: str,
+        authority_epoch: int,
+        selection_only: bool = False,
+    ) -> tuple[dict[str, Any], ...]:
+        # The shadow ranks citations only. Check the JSON structure on every
+        # row in PostgreSQL, including unselected rows. Never filter a bad row.
+        # The domain consumes canonical strings. Let PostgreSQL render UUIDs
+        # once, without decoding and reformatting three UUID objects per row.
+        # Sort by the original UUID columns, independent of text collation.
+        payload_column = (
+            "(jsonb_typeof(payload->'content') = 'object' AND "
+            "jsonb_typeof(payload->'evidenceRefs') = 'array') AS payload_shape_valid"
+            if selection_only else "payload"
+        )
+        cursor.execute(
+            f"""
+            SELECT memory_id::text AS memory_id, memory_version_id::text AS memory_version_id,
+                version_number, source_id::text AS source_id,
+                source_version, memory_kind, perspective_type, epistemic_status,
+                sensitivity, content_schema_version, content_hash, {payload_column}
+            FROM owner_truth.memory_projection_entries AS entry
             WHERE vault_id = %s AND authority_epoch = %s
-            ORDER BY memory_id ASC, version_number ASC, memory_version_id ASC
+            ORDER BY entry.memory_id ASC, version_number ASC, entry.memory_version_id ASC
             """,
             (vault_id, authority_epoch),
         )
         return tuple(
-            self._projection_entry_from_row(row)
+            self._projection_entry_from_row(row, selection_only=selection_only)
             for row in cursor.fetchall()
         )
 
@@ -886,12 +979,19 @@ class PostgresOwnerTruthMemoryProjectionRepository:
 
     @staticmethod
     def _projection_entry_from_row(
-        row: Mapping[str, Any],
+        row: Mapping[str, Any], *, selection_only: bool = False,
     ) -> dict[str, Any]:
-        payload = PostgresOwnerTruthMemoryProjectionRepository._json_object(
-            row.get("payload"),
-            field="projection entry payload",
-        )
+        if selection_only:
+            body = {"payload_shape_valid": row["payload_shape_valid"]}
+        else:
+            payload = PostgresOwnerTruthMemoryProjectionRepository._json_object(
+                row.get("payload"),
+                field="projection entry payload",
+            )
+            body = {
+                "content": payload.get("content"),
+                "evidenceRefs": list(payload.get("evidenceRefs") or ()),
+            }
         memory_id = str(row["memory_id"])
         memory_version_id = str(row["memory_version_id"])
         source_id = str(row["source_id"])
@@ -910,8 +1010,7 @@ class PostgresOwnerTruthMemoryProjectionRepository:
             "visibility": "owner",
             "contentSchemaVersion": str(row["content_schema_version"]),
             "contentHash": content_hash,
-            "content": payload.get("content"),
-            "evidenceRefs": list(payload.get("evidenceRefs") or ()),
+            **body,
             "citation": {
                 "memoryId": memory_id,
                 "memoryVersionId": memory_version_id,
@@ -994,9 +1093,35 @@ class OwnerTruthMemoryProjectionService:
         """Private materialization input. Not a complete person-memory model."""
         return self._read(context=context, context_only=True)
 
-    def _read(
-        self, *, context: OwnerTruthCommandContext, context_only: bool
+    def read_for_materialization(
+        self, *, context: OwnerTruthCommandContext, selected_versions: set[str],
     ) -> dict[str, Any]:
+        """Private second read. Only selected versions and their support have bodies."""
+        return self._read(context=context, context_only=True, selection_only=True,
+                          selected_versions=frozenset(selected_versions))
+
+    def read_for_selection(self, *, context: OwnerTruthCommandContext) -> dict[str, Any]:
+        """Citation filter only. Never use to render an answer."""
+        return self._read(context=context, context_only=True, selection_only=True)
+
+    def read_for_citation_check(self, *, context: OwnerTruthCommandContext) -> dict[str, Any]:
+        """Private post-answer fence check only. Never use to render, sort, or select."""
+        return self._read(
+            context=context,
+            context_only=True,
+            selection_only=True,
+            citation_check_only=True,
+        )
+
+    def _read(
+        self, *, context: OwnerTruthCommandContext, context_only: bool, selection_only: bool = False,
+        selected_versions: frozenset[str] | None = None,
+        citation_check_only: bool = False,
+    ) -> dict[str, Any]:
+        if citation_check_only and (
+            not (context_only and selection_only) or selected_versions is not None
+        ):
+            raise ValueError("citation check forbids entry bodies and requires selection_only")
         _assert_owner_context(context)
         with self._request_unit_of_work(
             correlation_id=f"owner-truth-memory-projection-read-{context.vault_id}",
@@ -1005,7 +1130,16 @@ class OwnerTruthMemoryProjectionService:
             try:
                 repository = self._store.owner_truth_memory_projection_repository()
                 if context_only and isinstance(repository, PostgresOwnerTruthMemoryProjectionRepository):
-                    return repository.read(context=context, context_only=True)
+                    if citation_check_only:
+                        return repository.read(
+                            context=context,
+                            context_only=True,
+                            selection_only=selection_only,
+                            selected_versions=selected_versions,
+                            citation_check_only=True,
+                        )
+                    return repository.read(context=context, context_only=True, selection_only=selection_only,
+                                           selected_versions=selected_versions)
                 return repository.read(context=context)
             except OwnerTruthCandidateReviewAccessDenied as error:
                 raise OwnerTruthMemoryProjectionAccessDenied(str(error)) from error

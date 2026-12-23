@@ -15,7 +15,7 @@ from app.services.owner_truth_live_memory_contract_errors import contract_failur
 
 
 LIVE_MEMORY_SUPPORT_SCHEMA_VERSION = "owner-truth-live-memory-support-v1"
-LIVE_MEMORY_SUPPORT_VALIDATOR_VERSION = "live-memory-support-validator-v2"
+LIVE_MEMORY_SUPPORT_VALIDATOR_VERSION = "live-memory-support-validator-v3"
 
 _SPEECH_ACTS = frozenset(
     {
@@ -92,6 +92,56 @@ def build_live_memory_evidence_catalog(
     return catalog
 
 
+# Match the whole proposed statement. The same words inside an experience,
+# quotation, denial or substantive correction are not an empty draft.
+_REPAIR = r"我(?:刚才)?(?:说|问)错了"
+_REPAIR_ONLY = re.compile(_REPAIR + r"[。.!！]?")
+_REPAIR_LEAD = re.compile(r"(?:[^。！？!?]+[？?]\s*)*" + _REPAIR + r"(?:[，,。]\s*|(?=我问的是))")
+_REASK = re.compile(r"我问的是[^，,；;。！？!?]*(?:谁(?!都)|什么|哪|几|怎么|多少|是否|吗)[^，,；;。！？!?]*[。！？!?]?")
+
+
+def _repair_context(text: str) -> str | None:
+    text = text.strip()
+    if any(mark in text for mark in ('“', '”', '「', '」', '"', "'")):
+        return None
+    if _REPAIR_ONLY.fullmatch(text):
+        return "control"
+    lead = _REPAIR_LEAD.match(text)
+    if not lead:
+        return None
+    rest = text[lead.end():].strip()
+    if _REASK.fullmatch(rest):
+        return "control"
+    if rest.startswith("我问的是") and not _REASK.match(rest):
+        return None
+    return "mixed"
+
+
+def _empty_repairs(
+    turns: Sequence[Mapping[str, Any]],
+    memories: Sequence[Mapping[str, Any]],
+    reviews: Mapping[int, tuple[str, tuple[int, ...]]],
+) -> tuple[set[int], set[int]]:
+    """Return draft and control-turn exclusions after strict support validation."""
+    sources = {t["index"]: t for t in turns if t.get("role") == "user"}
+    dropped, controls = set(), set()
+    for index, (verdict, supporting) in reviews.items():
+        memory = memories[index]
+        field = {"knowledge": "claim", "experience": "summary"}.get(memory.get("memoryKind"))
+        value = memory.get(field) if field else None
+        if (verdict != "supported" or not isinstance(value, str)
+                or not _REPAIR_ONLY.fullmatch(value.strip()) or memory.get("object") is not None):
+            continue
+        if set(memory["sourceTurnIndices"]) != set(supporting):
+            continue
+        contexts = {i: _repair_context(str(sources[i].get("text") or "")) for i in supporting}
+        if None in contexts.values():
+            continue
+        dropped.add(index)
+        controls.update(i for i, context in contexts.items() if context == "control")
+    return dropped, controls
+
+
 def _invalid(reason: str):
     return contract_failure("supportValidate", reason, eligible=True)
 
@@ -106,6 +156,23 @@ def validate_live_memory_support(
 ) -> list[dict[str, Any]]:
     """Return the final supported drafts or reject an incomplete review."""
 
+    validated, _ = validate_live_memory_support_with_coverage(
+        turns=turns, memories=memories, review=review,
+        responsibility_atom_ids=responsibility_atom_ids,
+        source_index_by_projected_index=source_index_by_projected_index,
+    )
+    return validated
+
+
+def validate_live_memory_support_with_coverage(
+    *,
+    turns: Sequence[Mapping[str, Any]],
+    memories: Sequence[Mapping[str, Any]],
+    review: Mapping[str, Any],
+    responsibility_atom_ids: Sequence[str] | None = None,
+    source_index_by_projected_index: Mapping[int, int] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Derive publication coverage separately from the original provider proof."""
     if review.get("schemaVersion") != LIVE_MEMORY_SUPPORT_SCHEMA_VERSION:
         raise _invalid("schemaInvalid")
 
@@ -275,8 +342,27 @@ def validate_live_memory_support(
     if not atom_scoped and fact_bearing_indices - supported_indices - superseded_indices:
         raise _invalid("factWithoutFinalDraft")
 
-    return [
+    # A resolved atom already has an owner and cannot be silently retired here.
+    dropped, controls = (set(), set())
+    if not atom_scoped and source_index_by_projected_index is None:
+        dropped, controls = _empty_repairs(turns, memories, memory_reviews)
+    if dropped:
+        remaining = {
+            turn_index for index, (verdict, supporting) in memory_reviews.items()
+            if verdict == "supported" and index not in dropped for turn_index in supporting
+        }
+        controls -= remaining
+        # A mixed turn still needs its own substantive draft or a valid
+        # supersession. Do not let the filler satisfy the coverage requirement.
+        if fact_bearing_indices - controls - remaining - superseded_indices:
+            raise _invalid("factWithoutFinalDraft")
+    supported = [
         dict(memory)
         for index, memory in enumerate(memories)
-        if memory_reviews[index][0] == "supported"
+        if memory_reviews[index][0] == "supported" and index not in dropped
     ]
+    assessments = [
+        {**item, "speechAct": "conversationControl"} if item["turnIndex"] in controls else dict(item)
+        for item in raw_turn_reviews
+    ]
+    return supported, assessments

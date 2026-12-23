@@ -1,4 +1,4 @@
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 import asyncio
 from dataclasses import replace
 import hashlib
@@ -443,6 +443,7 @@ from app.services.owner_truth_interview_review_batch_inbox import (
     OWNER_TRUTH_INTERVIEW_PENDING_REVIEW_BATCH_INBOX_SCHEMA_VERSION,
     OwnerTruthInterviewPendingReviewBatchInboxReadService,
 )
+from app.services.echo_provider_timing import echo_phase, observe_echo_request
 from app.services.owner_truth_answer_citation import (
     OwnerTruthAnswerCitationCommand,
     OwnerTruthAnswerCitationConflict,
@@ -7887,6 +7888,12 @@ async def database_request_unit_of_work(request: Request, call_next):
         return await call_next(request)
 
     correlation_id = secrets.token_hex(16)
+    timing = observe_echo_request(correlation_id) if request.url.path == "/echo/answers" else nullcontext()
+    with timing as timer:
+        return await _run_database_request(request, call_next, unit_of_work_factory, correlation_id, timer)
+
+
+async def _run_database_request(request, call_next, unit_of_work_factory, correlation_id, timer):
     command_id = secrets.token_hex(16)
     try:
         if (
@@ -7900,7 +7907,13 @@ async def database_request_unit_of_work(request: Request, call_next):
             correlation_id=correlation_id,
             command_id=command_id,
         ) as unit_of_work:
-            response = await call_next(request)
+            if timer:
+                timer("enter")
+            try:
+                response = await call_next(request)
+            finally:
+                if timer:
+                    timer("handler")
             request_state = getattr(request, "state", None)
             commit_security_attempt = bool(
                 getattr(request_state, "commit_security_attempt", False)
@@ -7937,6 +7950,8 @@ async def database_request_unit_of_work(request: Request, call_next):
             "ticketStoreCommitted",
             request.state.voice_launch_started_at,
         )
+    if timer:
+        timer("exit")
     response.headers["X-DreamJourney-Correlation-Id"] = correlation_id
     return response
 
@@ -18053,29 +18068,30 @@ def _has_answer_before_legacy_gap(text: str, query: str, context: str) -> bool:
 
 @app.post("/echo/answers")
 def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONResponse:
-    owner_subject_id, payload = _principal_owned_payload(request, payload)
-    query = str(payload.get("query") or "").strip()
-    if not query:
-        raise HTTPException(status_code=400, detail="query is required")
-    if len(query) > DeepSeekEchoAnswerProxy.maximum_query_characters:
-        raise HTTPException(status_code=400, detail="query is too long")
-    product_session_id = str(payload.get("productSessionId") or "").strip()
-    if len(product_session_id) > 128:
-        raise HTTPException(status_code=400, detail="productSessionId is too long")
-    client_turn_id = str(payload.get("clientTurnId") or "").strip()
-    if len(client_turn_id) > 128:
-        raise HTTPException(status_code=400, detail="clientTurnId is too long")
+    with echo_phase("access"):
+        owner_subject_id, payload = _principal_owned_payload(request, payload)
+        query = str(payload.get("query") or "").strip()
+        if not query:
+            raise HTTPException(status_code=400, detail="query is required")
+        if len(query) > DeepSeekEchoAnswerProxy.maximum_query_characters:
+            raise HTTPException(status_code=400, detail="query is too long")
+        product_session_id = str(payload.get("productSessionId") or "").strip()
+        if len(product_session_id) > 128:
+            raise HTTPException(status_code=400, detail="productSessionId is too long")
+        client_turn_id = str(payload.get("clientTurnId") or "").strip()
+        if len(client_turn_id) > 128:
+            raise HTTPException(status_code=400, detail="clientTurnId is too long")
 
-    owner_truth_audit_context = _owner_truth_context_authority_context(
-        request,
-        owner_subject_id=owner_subject_id,
-        payload=payload,
-    )
-    text_session_context = _owner_truth_private_echo_session_context(
-        request,
-        owner_subject_id=owner_subject_id,
-        payload=payload,
-    )
+        owner_truth_audit_context = _owner_truth_context_authority_context(
+            request,
+            owner_subject_id=owner_subject_id,
+            payload=payload,
+        )
+        text_session_context = _owner_truth_private_echo_session_context(
+            request,
+            owner_subject_id=owner_subject_id,
+            payload=payload,
+        )
     text_conversation_context = None
     if product_session_id:
         # A product session is always a server-owned conversation. Never let
@@ -18114,15 +18130,16 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
             recent_turns=text_conversation_context.prompt_turns,
             memory_dialogue_enabled=settings.owner_truth_memory_dialogue_enabled,
         ).retrieval_query
-    packet, owner_truth_audit_context, owner_truth_materialization = (
-        _build_authorized_echo_context(
-            request,
-            owner_subject_id=owner_subject_id,
-            payload=payload,
-            authority_context=owner_truth_audit_context,
-            retrieval_query=retrieval_query,
+    with echo_phase("context"):
+        packet, owner_truth_audit_context, owner_truth_materialization = (
+            _build_authorized_echo_context(
+                request,
+                owner_subject_id=owner_subject_id,
+                payload=payload,
+                authority_context=owner_truth_audit_context,
+                retrieval_query=retrieval_query,
+            )
         )
-    )
     safety = packet.get("safetyPolicy") if isinstance(packet, dict) else None
     effects = safety.get("effects") if isinstance(safety, dict) else None
     provider_effects_allowed = bool(
@@ -18228,17 +18245,18 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
         proxy = DeepSeekEchoAnswerProxy(settings)
         provider_started_at = time.monotonic()
         try:
-            answer_text = proxy.request_answer(
-                query=query,
-                generation_context=str(generation.get("text") or ""),
-                persona_scope=str(persona.get("personaScope") or "personal"),
-                persona_name=str(payload.get("personaName") or ""),
-                recent_turns=recent_turns,
-                requires_authorized_memory=requires_authorized_memory,
-                time_zone=request.headers.get(TIME_ZONE_HEADER, "UTC"),
-                public_information=public_information,
-                **dialogue_kwargs,
-            )
+            with echo_phase("provider"):
+                answer_text = proxy.request_answer(
+                    query=query,
+                    generation_context=str(generation.get("text") or ""),
+                    persona_scope=str(persona.get("personaScope") or "personal"),
+                    persona_name=str(payload.get("personaName") or ""),
+                    recent_turns=recent_turns,
+                    requires_authorized_memory=requires_authorized_memory,
+                    time_zone=request.headers.get(TIME_ZONE_HEADER, "UTC"),
+                    public_information=public_information,
+                    **dialogue_kwargs,
+                )
             _record_provider_cost_attempt(
                 request,
                 provider="deepseek",
@@ -18256,18 +18274,19 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
                 and answer_text.strip().startswith(DeepSeekEchoAnswerProxy.memory_gap_marker)
             ):
                 provider_started_at = time.monotonic()
-                answer_text = proxy.request_answer(
-                    query=query,
-                    generation_context=str(generation.get("text") or ""),
-                    persona_scope=str(persona.get("personaScope") or "personal"),
-                    persona_name=str(payload.get("personaName") or ""),
-                    recent_turns=recent_turns,
-                    requires_authorized_memory=False,
-                    open_domain_repair=True,
-                    time_zone=request.headers.get(TIME_ZONE_HEADER, "UTC"),
-                    public_information=public_information,
-                    **dialogue_kwargs,
-                )
+                with echo_phase("provider"):
+                    answer_text = proxy.request_answer(
+                        query=query,
+                        generation_context=str(generation.get("text") or ""),
+                        persona_scope=str(persona.get("personaScope") or "personal"),
+                        persona_name=str(payload.get("personaName") or ""),
+                        recent_turns=recent_turns,
+                        requires_authorized_memory=False,
+                        open_domain_repair=True,
+                        time_zone=request.headers.get(TIME_ZONE_HEADER, "UTC"),
+                        public_information=public_information,
+                        **dialogue_kwargs,
+                    )
                 _record_provider_cost_attempt(
                     request,
                     provider="deepseek",
@@ -18399,15 +18418,16 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
         and str(owner_truth_materialization.get("contextHash") or "").strip()
     ):
         try:
-            audit = OwnerTruthAnswerCitationService(store, enabled=True).record_context_build(
-                context=owner_truth_audit_context,
-                command=OwnerTruthAnswerCitationCommand(
-                    command_id="echo-answer-" + secrets.token_hex(16),
-                    answer_text=answer_text,
-                    context_trace_id=str(packet.get("traceId") or ""),
-                ),
-                context_build=owner_truth_materialization,
-            )
+            with echo_phase("audit"):
+                audit = OwnerTruthAnswerCitationService(store, enabled=True).record_context_build(
+                    context=owner_truth_audit_context,
+                    command=OwnerTruthAnswerCitationCommand(
+                        command_id="echo-answer-" + secrets.token_hex(16),
+                        answer_text=answer_text,
+                        context_trace_id=str(packet.get("traceId") or ""),
+                    ),
+                    context_build=owner_truth_materialization,
+                )
             answer_id = audit.answer_id
         except OwnerTruthMemoryProjectionError as error:
             raise _owner_truth_answer_citation_http_error(error) from error
@@ -18619,7 +18639,7 @@ async def realtime_voice_stream(websocket: WebSocket) -> None:
     await websocket.accept()
     release_reason = "clientDisconnected"
     try:
-        await broker.relay(websocket, lease)
+        release_reason = await broker.relay(websocket, lease)
     except RealtimeVoiceAuthorizationRevoked:
         release_reason = "authorizationRevoked"
         try:

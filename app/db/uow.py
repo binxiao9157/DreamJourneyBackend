@@ -5,6 +5,25 @@ from typing import Any, Dict, Optional
 
 from app.db.pool import ConnectionPoolExhausted
 
+_TRANSACTION_STATUS_IDLE = 0
+
+
+def _transaction_status(connection: Any) -> Optional[int]:
+    info = getattr(connection, "info", None)
+    status = getattr(info, "transaction_status", None)
+    if isinstance(status, bool) or not isinstance(status, int):
+        return None
+    return status
+
+
+def _begin_root_transaction_sql(connection: Any) -> str:
+    # Default non-autocommit DB-API/psycopg connections implicitly emit BEGIN
+    # before the first SQL statement; executing an explicit SQL BEGIN causes
+    # PostgreSQL to warn "there is already a transaction in progress".
+    if getattr(connection, "autocommit", None) is False:
+        return "SELECT 1"
+    return "BEGIN"
+
 
 class UnitOfWorkMetrics:
     def __init__(self) -> None:
@@ -89,12 +108,21 @@ class DatabaseUnitOfWork:
             raise
         self.metrics.checkout()
         try:
+            transaction_status = _transaction_status(self.connection)
+            if (
+                transaction_status is not None
+                and transaction_status != _TRANSACTION_STATUS_IDLE
+            ):
+                raise RuntimeError(
+                    "database connection checkout is not idle "
+                    f"(transaction_status={transaction_status})"
+                )
             # Establish the root transaction before repository code can open a
             # nested psycopg transaction. Nested ``connection.transaction()``
             # blocks then become savepoints instead of independently committing
             # an aggregate before the request/job UoW has finished.
             with self.connection.cursor() as cursor:
-                cursor.execute("BEGIN")
+                cursor.execute(_begin_root_transaction_sql(self.connection))
         except Exception:
             self.metrics.failed()
             try:
