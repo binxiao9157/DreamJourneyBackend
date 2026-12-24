@@ -372,6 +372,9 @@ class OwnerTruthProjectionRightsService:
                     rights=result.snapshot,
                 )
             )
+            cache = getattr(self._store, "_owner_truth_person_memory_profile_cache", None)
+            if cache is not None:
+                cache.invalidate(context)
             return result
 
     def _request_unit_of_work(

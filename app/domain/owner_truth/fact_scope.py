@@ -5,6 +5,24 @@ _YEAR = re.compile(r"(?<!\d)(?:19|20)\d{2}(?=\s*年)")
 _STAGES = (("本科", "学士"), ("硕士", "研究生"), ("博士",))
 _CORRECTION = re.compile(r"(?:实际|更正|纠正|核对|查了|记错|应该是|才是|并非|不是.{0,16}而是)")
 _EVENTS = re.compile(r"毕业|入学|搬家|工作|结婚|出生|喜欢|爱吃|旅行|退休")
+_YEAR_REPLACEMENT = re.compile(
+    r"我?(?:并非|并?不是)[在于]?\s*\d{4}\s*年\s*(?P<event>毕业|入学|搬家|工作|结婚|出生|退休)的?"
+    r"[，,；;。]\s*(?:而)?(?P<affirmed>我?是[在于]?\s*\d{4}\s*年\s*(?P=event)的?[。！]?)"
+)
+_PREFERENCE_CHANGE = re.compile(
+    r"(?P<past>我?(?:以前|过去|曾经)我?[不最]?喜欢(?P<object>[^\s，,。！？；;]{1,32}))"
+    r"[，,；;]\s*(?P<current>我?(?:现在|如今|目前|当前)我?[不最]?喜欢(?P=object))[。！]?"
+)
+
+
+def year_replacement(text):
+    """Only resolve a denial followed by the same subject's explicit replacement event."""
+    return _YEAR_REPLACEMENT.fullmatch(text)
+
+
+def preference_change(text):
+    match = _PREFERENCE_CHANGE.fullmatch(text)
+    return (match["past"], match["current"]) if match else ()
 
 
 def stage(text):
@@ -63,7 +81,8 @@ def matches_scope(query, text):
     if re.search("喜欢|爱吃|偏好|讨厌", query):
         target = period(query)
         observed = period(text) or ("past" if _YEAR.search(text) else "")
-        if target and target != observed:
+        # Search documents concatenate the narrative, fields and facet terms.
+        if target and target != observed and not any(preference_change(part) for part in text.split()):
             return False
     return True
 
@@ -87,6 +106,9 @@ def place_conflict(a, b):
 
 def effective_narrative(text, budget):
     """Resolve explicit year corrections on the full source, before budgeting excerpts."""
+    correction = year_replacement(text)
+    if correction and len(correction["affirmed"]) <= budget:
+        return correction["affirmed"], [list(correction.span("affirmed"))]
     if len(text) <= budget and not _CORRECTION.search(text):
         return text, []
     spans = list(re.finditer(r"[^。！？；;\n]+[。！？；;\n]?", text))

@@ -139,13 +139,14 @@ class OwnerTruthFormalMemoryFacetFilter:
 class OwnerTruthFormalMemoryCursor:
     created_at: str
     memory_id: str
+    binding: str
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "created_at", _nonblank(self.created_at, field="cursor.createdAt"))
         object.__setattr__(self, "memory_id", _uuid(self.memory_id, field="cursor.memoryId"))
 
     def encode(self) -> str:
-        payload = _canonical_json({"createdAt": self.created_at, "memoryId": self.memory_id})
+        payload = _canonical_json({"createdAt": self.created_at, "memoryId": self.memory_id, "binding": self.binding})
         return base64.urlsafe_b64encode(payload.encode("utf-8")).decode("ascii").rstrip("=")
 
     @classmethod
@@ -156,7 +157,7 @@ class OwnerTruthFormalMemoryCursor:
         try:
             padded = normalized + "=" * (-len(normalized) % 4)
             payload = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
-            return cls(created_at=payload["createdAt"], memory_id=payload["memoryId"])
+            return cls(created_at=payload["createdAt"], memory_id=payload["memoryId"], binding=payload.get("binding", ""))
         except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
             raise OwnerTruthFormalMemoryError("cursor is invalid") from exc
 
@@ -342,6 +343,8 @@ class OwnerTruthFormalMemoryCorrectionResult:
 
 
 class OwnerTruthFormalMemoryRepository(Protocol):
+    def read_revision(self, *, context: OwnerTruthCommandContext) -> tuple[int, int, int]: ...
+
     def list_current(
         self, *, context: OwnerTruthCommandContext, query: OwnerTruthFormalMemoryQuery
     ) -> tuple[tuple[OwnerTruthFormalMemory, ...], bool]: ...
@@ -403,6 +406,13 @@ def _version_from_activation(
 class InMemoryOwnerTruthFormalMemoryRepository:
     def __init__(self, review_repository: InMemoryOwnerTruthCandidateReviewRepository) -> None:
         self._review = review_repository
+
+    def read_revision(self, *, context):
+        try:
+            epoch, revision = self._review.formal_read_revision(context=context)
+        except OwnerTruthCandidateReviewAccessDenied as exc:
+            raise OwnerTruthFormalMemoryAccessDenied("inactive vault") from exc
+        return epoch, revision, 0
 
     def _memories(self, *, context: OwnerTruthCommandContext) -> tuple[OwnerTruthFormalMemory, ...]:
         _assert_owner_context(context)
@@ -535,6 +545,44 @@ class InMemoryOwnerTruthFormalMemoryRepository:
 
 
 class PostgresOwnerTruthFormalMemoryRepository:
+    # Corrections keep the original evidence as well as their new source.
+    # All referenced versions must still be visible, even on direct ID reads.
+    _CURRENT_SOURCES = """
+        source.state = 'active'
+        AND source.source_version = version.source_version
+        AND source.owner_subject_id = memory.owner_subject_id
+        AND source.authority_epoch = memory.authority_epoch
+        AND memory.authority_epoch = (SELECT authority_epoch FROM owner_truth.vaults WHERE vault_id=memory.vault_id)
+        AND NOT EXISTS (
+            SELECT 1 FROM jsonb_array_elements(version.payload->'evidenceRefs') AS ref
+            WHERE NOT EXISTS (
+                SELECT 1 FROM owner_truth.sources s
+                WHERE s.vault_id=memory.vault_id AND s.id=(ref->>'sourceId')::uuid
+                  AND s.owner_subject_id=memory.owner_subject_id AND s.state='active'
+                  AND s.authority_epoch=memory.authority_epoch
+                  AND s.source_version::text=ref->>'sourceVersion'
+            )
+        )
+    """
+
+    def read_revision(self, *, context):
+        # Source redaction can invalidate a version without a memory edit.
+        # Read its existing dependency watermark as well as the edit sequence.
+        with self._cursor() as cursor:
+            cursor.execute("""
+                SELECT v.authority_epoch,
+                       COALESCE((SELECT revision FROM owner_truth.memory_revisions
+                                 WHERE vault_id=v.vault_id), 0) AS revision,
+                       COALESCE((SELECT max(request_id) FROM owner_truth.source_projection_rebuild_requests
+                                 WHERE vault_id=v.vault_id), 0) AS dependency
+                  FROM owner_truth.vaults v
+                 WHERE v.vault_id=%s AND v.owner_subject_id=%s AND v.status='active'
+            """, (context.vault_id, context.owner_subject_id))
+            row = cursor.fetchone()
+        if not row:
+            raise OwnerTruthFormalMemoryAccessDenied("inactive vault")
+        return row["authority_epoch"], row["revision"], row["dependency"]
+
     def __init__(self, connection: Any) -> None:
         if connection is None:
             raise ValueError("an active database connection is required")
@@ -549,8 +597,7 @@ class PostgresOwnerTruthFormalMemoryRepository:
             "memory.owner_subject_id = %s",
             "memory.status = 'active'",
             "version.is_current = TRUE",
-            "source.state = 'active'",
-            "source.source_version = version.source_version",
+            self._CURRENT_SOURCES,
         ]
         params: list[Any] = [context.vault_id, context.owner_subject_id]
         if query.kind:
@@ -599,7 +646,7 @@ class PostgresOwnerTruthFormalMemoryRepository:
         with self._cursor() as cursor:
             self._assert_active_vault(cursor, context=context)
             cursor.execute(
-                """
+                f"""
                 SELECT memory.id AS memory_id, memory.memory_kind,
                     memory.perspective_type, memory.epistemic_status,
                     memory.sensitivity, version.id AS version_id,
@@ -615,8 +662,7 @@ class PostgresOwnerTruthFormalMemoryRepository:
                   ON receipt.vault_id = version.vault_id AND receipt.id = version.decision_receipt_id
                 WHERE memory.vault_id = %s AND memory.id = %s
                   AND memory.owner_subject_id = %s AND memory.status = 'active'
-                  AND source.state = 'active'
-                  AND source.source_version = version.source_version
+                  AND {self._CURRENT_SOURCES}
                 ORDER BY version.version_number DESC
                 LIMIT %s
                 """,
@@ -695,7 +741,7 @@ class PostgresOwnerTruthFormalMemoryRepository:
                     correction_link_id=str(uuid5(_CORRECTION_LINK_NAMESPACE, f"{context.vault_id}:{existing['id']}")),
                 )
             cursor.execute(
-                """
+                f"""
                 SELECT memory.memory_kind, memory.perspective_type,
                     memory.epistemic_status, memory.sensitivity,
                     memory.authority_epoch, version.id AS version_id,
@@ -709,8 +755,7 @@ class PostgresOwnerTruthFormalMemoryRepository:
                 WHERE memory.vault_id = %s AND memory.id = %s
                   AND memory.owner_subject_id = %s AND memory.status = 'active'
                   AND version.is_current = TRUE
-                  AND source.state = 'active'
-                  AND source.source_version = version.source_version
+                  AND {self._CURRENT_SOURCES}
                 FOR UPDATE OF memory, version
                 """,
                 (context.vault_id, memory_id, context.owner_subject_id),
@@ -854,6 +899,7 @@ class PostgresOwnerTruthFormalMemoryRepository:
 
 
 class OwnerTruthFormalMemoryStore(Protocol):
+    def owner_truth_projection_rights_repository(self) -> Any: ...
     def owner_truth_formal_memory_repository(self) -> OwnerTruthFormalMemoryRepository: ...
     def owner_truth_candidate_review_repository(self) -> Any: ...
 
@@ -862,16 +908,41 @@ class OwnerTruthFormalMemoryService:
     def __init__(self, store: OwnerTruthFormalMemoryStore) -> None:
         self._store = store
 
+    def revision(self, *, context: OwnerTruthCommandContext, derived: bool = False) -> str:
+        from app.domain.owner_truth.projection_rights import OwnerTruthProjectionRightsError
+        from app.services.owner_truth_derived_memory_access import OwnerTruthDerivedMemoryAccessDenied
+        _assert_owner_context(context)
+        with self._uow(correlation_id=f"formal-revision:{context.vault_id}", command_id="formalReadRevision"):
+            epoch, revision, dependency = self._store.owner_truth_formal_memory_repository().read_revision(context=context)
+            try:
+                rights = self._store.owner_truth_projection_rights_repository().read(
+                    context=context, authority_epoch=epoch)
+            except OwnerTruthProjectionRightsError as exc:
+                raise OwnerTruthFormalMemoryAccessDenied("invalid formal rights") from exc
+        if derived and not rights.projection_allowed:
+            raise OwnerTruthDerivedMemoryAccessDenied("derived memory is unavailable")
+        return _digest([context.owner_subject_id, context.vault_id, epoch, rights.revision,
+                        rights.state.value, revision, dependency])
+
     def list(self, *, context: OwnerTruthCommandContext, query: OwnerTruthFormalMemoryQuery) -> OwnerTruthFormalMemoryPage:
         _assert_owner_context(context)
         with self._uow(correlation_id=f"formal-memory-list:{context.vault_id}", command_id="formalMemoryList"):
-            items, has_more = self._store.owner_truth_formal_memory_repository().list_current(context=context, query=query)
+            revision = self.revision(context=context)
+            binding = _digest([revision, query.kind, query.query, sorted((f.name, f.value) for f in query.facets)])
+            changed = query.cursor is not None and query.cursor.binding != binding
+            if not changed:
+                items, has_more = self._store.owner_truth_formal_memory_repository().list_current(context=context, query=query)
+                changed = self.revision(context=context) != revision
+        # Expected version conflicts must not poison a caller's retry transaction.
+        if changed:
+            raise OwnerTruthFormalMemoryConflict("formal memory page changed")
         next_cursor = None
         if has_more and items:
             last = items[-1]
             next_cursor = OwnerTruthFormalMemoryCursor(
                 created_at=last.current_version.created_at,
                 memory_id=last.memory_id,
+                binding=binding,
             ).encode()
         return OwnerTruthFormalMemoryPage(items=items, next_cursor=next_cursor)
 
@@ -967,7 +1038,11 @@ class OwnerTruthFormalMemoryService:
             review_repository = self._store.owner_truth_candidate_review_repository()
             transaction = getattr(review_repository, "transaction", None)
             with transaction() if callable(transaction) else nullcontext():
-                return self._commit(context, command, normalized_memory_id, review_command, repository, review_repository)
+                result = self._commit(context, command, normalized_memory_id, review_command, repository, review_repository)
+        cache = getattr(self._store, "_owner_truth_person_memory_profile_cache", None)
+        if cache is not None:
+            cache.invalidate(context)
+        return result
 
     def _commit(self, context, command, normalized_memory_id, review_command, repository, review_repository):
         prepared = repository.prepare_correction(

@@ -21,6 +21,128 @@ class Store:
     def read(self, *, context):return dict(state='ready',rightsState='active',authorityEpoch=0,memoryRevision=1,checkpoint='fixture',entries=self.entries,personMemoryModel={})
 
 class BusinessBoundaryTests(unittest.TestCase):
+    def test_personal_fields_do_not_cross_subject_event_or_period(self):
+        from app.services.echo_formal_evidence import verify_answer
+        for question, fact in (
+            ("我的大学同学是谁？", "我在甲大学毕业。"),
+            ("我大学毕业后在哪任职？", "我在甲大学毕业。"),
+            ("我在哪所大学毕业？", "小王在乙大学毕业。"),
+            ("我在哪所大学毕业？", "2016年，我父亲从乙大学毕业。"),
+            ("我在哪所大学毕业？", "李华2016年在甲大学毕业。"),
+            ("我的出生地在哪？", "张三出生在杭州。"),
+            ("张三在哪所大学毕业？", "我在甲大学毕业。"),
+            ("我的同事小李在哪所大学毕业？", "我的同事小张从乙大学毕业。"),
+            ("我的同事小李在哪所大学毕业？", "我的朋友小李从乙大学毕业。"),
+            ("我2016年在哪所大学毕业？", "我2018年从乙大学毕业。"),
+            ("我2016年在哪所大学毕业？", "我2016年入学，2019年从乙大学毕业。"),
+            ("我2016年在哪所大学毕业？", "我2016年入学，后来从乙大学毕业。"),
+            ("我的大学学费是多少？", "小王每年学费是五千元。"),
+            ("我的大学学费是多少？", "李华的学费是五千元。"),
+            ("我的父亲是做什么的？", "我的父亲已经退休。"),
+            ("我现在在哪工作？", "我曾经在甲公司工作。"),
+            ("我的大学学费是多少？", "我的大学学费还不知道，生活费两千元。"),
+            ("我现在哪个单位上班？", "我的朋友现在在甲单位上班。"),
+            ("我现在喜欢喝咖啡吗？", "我现在喜欢吃东坡肉。"),
+            ("我从哪所大学毕业？", "我大学毕业了。"),
+            ("我什么时候毕业？", "2016年我入学，毕业时间未知。"),
+        ):
+            with self.subTest(question=question, fact=fact):
+                self.assertFalse(verify_answer(question, [fact], "你2016年毕业。").indexes)
+        result = verify_answer("我的大学毕业学校和学费是多少？",
+                               ["我从甲大学毕业。", "我读大学时学费每年五千元。"])
+        self.assertEqual(set(result.indexes), {0, 1})
+        self.assertIn("甲大学", result.text)
+        self.assertIn("五千元", result.text)
+
+    def test_explicit_subject_and_year_follow_the_event_not_retrieval_order(self):
+        from app.services.echo_formal_evidence import verify_answer
+        for question, facts in (
+            ("我的爸爸是哪所学校毕业的？",
+             ["我母亲从乙大学毕业。", "父亲在甲大学毕业。"]),
+            ("我的同事小李在哪所大学毕业？",
+             ["我的同事小张从乙大学毕业。", "我的同事小李从甲大学毕业。"]),
+            ("我2016年在哪所大学毕业？",
+             ["我2016年入学，2019年从乙大学毕业。", "2016年，我从甲大学毕业。"]),
+        ):
+            for rows in (facts, facts[::-1]):
+                for answer in ("", "你从乙大学毕业。"):
+                    result = verify_answer(question, rows, answer)
+                    self.assertEqual([rows[i] for i in result.indexes], facts[1:])
+                    self.assertIn("甲大学", result.text)
+                    self.assertNotIn("乙大学", result.text)
+
+    def test_nonfactual_conversation_does_not_inherit_a_biographical_citation(self):
+        from app.services.echo_formal_evidence import verify_answer
+        for reply in ("毕业后你有什么打算？", "可以聊聊毕业旅行。"):
+            result = verify_answer("聊聊毕业的事吧。", ["我2016年从甲大学毕业。"], reply, required=False)
+            self.assertEqual(result.text, reply)
+            self.assertFalse(result.indexes)
+
+    def test_retracted_year_and_past_negation_cannot_answer_for_the_present(self):
+        from app.domain.owner_truth.fact_scope import matches_scope
+        from app.services.echo_formal_evidence import verify_answer
+        graduation = "我不是 2016 年毕业的，我是 2017 年毕业的"
+        result = verify_answer("我哪年毕业？", [graduation], "你2016年毕业。")
+        self.assertIn("2017", result.text)
+        self.assertNotIn("2016", result.text)
+        self.assertEqual(result.indexes, (0,))
+        coffee = "我以前不喜欢喝咖啡，现在喜欢喝咖啡"
+        for question, yes, no in (("我现在喜欢喝什么？", "现在喜欢", "不喜欢"),
+                                  ("我以前喜欢喝咖啡吗？", "以前不喜欢", "现在喜欢")):
+            self.assertTrue(matches_scope(question, "preference " + coffee + " positive"))
+            result = verify_answer(question, [coffee], "你现在不喜欢喝咖啡。")
+            self.assertEqual(result.indexes, (0,))
+            self.assertIn(yes, result.text)
+            self.assertNotIn(no, result.text)
+        both = verify_answer("我的口味有什么变化？", [coffee])
+        self.assertEqual(both.indexes, (0,))
+        self.assertIn("现在喜欢", both.text)
+        self.assertIn("以前不喜欢", both.text)
+        for other in ("我以前不喜欢喝咖啡，现在父亲喜欢喝咖啡", "我以前不喜欢喝咖啡，现在喜欢喝茶"):
+            self.assertFalse(verify_answer("我现在喜欢喝咖啡吗？", [other]).indexes)
+
+    def test_past_and_current_preferences_and_degrees_keep_distinct_sources(self):
+        from app.services.echo_formal_evidence import verify_answer
+        for facts, ask_first, ask_both in (
+            (["我2016年喜欢吃东坡肉。", "我现在不喜欢吃东坡肉。"],
+             "我以前喜欢吃什么？", "我以前和现在喜欢吃什么？"),
+            (["我2016年喜欢吃东坡肉。", "我现在不喜欢吃东坡肉。"],
+             "我以前喜欢吃什么？", "我的口味有什么变化？"),
+            (["我2016年从甲大学本科毕业。", "我2019年从甲大学硕士毕业。"],
+             "我本科哪一年毕业？", "我的本科和硕士分别哪年毕业？"),
+        ):
+            for rows in (facts, facts[::-1]):
+                first = verify_answer(ask_first, rows)
+                self.assertEqual(first.indexes, (rows.index(facts[0]),))
+                both = verify_answer(ask_both, rows)
+                self.assertEqual([rows[i] for i in both.indexes], facts)
+                self.assertIn(facts[0][1:], both.text)
+                self.assertIn(facts[1][1:], both.text)
+                partial = verify_answer(ask_both, rows[:1])
+                self.assertEqual(partial.reason, "partial")
+                self.assertEqual(partial.indexes, (0,))
+
+    def test_conflict_does_not_report_a_different_subject_period_or_object(self):
+        from app.services.echo_formal_evidence import relevant_conflict
+        row = dict(visibility="owner", sensitivity="standard", perspectiveType="firstPerson",
+                   epistemicStatus="recalled", content={"statement":"我现在不喜欢吃东坡肉。"})
+        self.assertTrue(relevant_conflict("我现在喜欢吃什么？", row))
+        for question in ("我现在喜欢喝咖啡吗？", "父亲现在喜欢吃什么？", "我以前喜欢吃什么？"):
+            self.assertFalse(relevant_conflict(question, row))
+        self.assertFalse(relevant_conflict("我现在喜欢吃什么？", dict(row, visibility="hidden")))
+
+    def test_both_paths_use_business_text_not_prompt_json(self):
+        from app.services.echo_formal_evidence import verify_answer
+        prompt = 'referenceContext={"statement":"这个专业","sourceId":"hidden"}'
+        question = "我的大学本科专业是什么？"
+        facts = ["我大学本科主修软件工程专业。这个专业需要学习编程。"]
+        for result in (DeepSeekEchoAnswerProxy.fallback_answer(
+                query=question, facts=facts, generation_context=prompt, persona_scope="personal"),
+                verify_answer(question, facts, prompt).text):
+            self.assertIn("软件工程", result)
+            self.assertNotRegex(result, "referenceContext|statement|hidden|这个专业")
+        self.assertFalse(verify_answer(question, [prompt]).indexes)
+
     def test_typed_keeps_object_boundary_for_orphan_fragment(self):
         rendered=Material._render_entry(entry=entry(),citation=dict(memoryVersionId='v-fragment'))
         self.assertIn('referenceContext',rendered)
@@ -124,6 +246,39 @@ class RecordedV5MaterializationTests(unittest.TestCase):
         self.assertIn('"objectLabel":"它"',result['text'])
         self.assertNotIn('浅绿色陶瓷风铃',result['text']) # unselected anchor must not be read implicitly
         self.assertEqual(x,before)
+
+    def test_non_prefix_budget_and_exact_separator(self):
+        for lengths, expected in (
+            ((4627, 216), [1]), ((216, 4627), [0]), ((2868, 216), [0, 1]),
+            ((4096, 4627), [0]), ((3878, 216), [0, 1]), ((3879, 216), [0]), ((4627,), []),
+        ):
+            with self.subTest(lengths=lengths):
+                entries = [({"memoryVersionId":str(i)}, "甲" * n) for i, n in enumerate(lengths)]
+                text, indexes, truncated = Material._bounded_generation_text(entries)
+                self.assertEqual(indexes, expected)
+                self.assertEqual(truncated, len(expected) < len(lengths))
+                self.assertLessEqual(len(text), 4096)
+
+    def test_later_short_group_keeps_its_own_source_after_oversize(self):
+        x = self.fixture()
+        selected = x["selected"][:2]
+        with patch.object(Material, "_render_semantic_group", side_effect=["长" * 4627, "短" * 216]):
+            cites, generation = Material(None)._materialize_selected_context(
+                projection=x["projection"], selected_context=selected)
+        self.assertEqual(generation["text"], "短" * 216)
+        self.assertEqual([c["memoryVersionId"] for c in cites], [selected[1]["memoryVersionId"]])
+        self.assertEqual(generation["selectedIndexes"], [1])
+
+    def test_orphan_reference_cannot_replace_skipped_evidence(self):
+        x = self.fixture()
+        # Third group: "我每周五傍晚用软布擦拭它", with no object of its own.
+        selected = [x["selected"][0], x["selected"][2]]
+        with patch.object(Material, "_render_semantic_group", side_effect=["长" * 4627, "它" * 216]):
+            cites, generation = Material(None)._materialize_selected_context(
+                projection=x["projection"], selected_context=selected, query="我擦拭的物件是什么？")
+        self.assertFalse(cites)
+        self.assertTrue(generation["truncated"])
+        self.assertFalse(generation["factBodies"])
 
     def test_budget_never_cites_unsent_groups(self):
         x=self.fixture()

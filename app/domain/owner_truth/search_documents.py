@@ -879,6 +879,8 @@ def has_direct_query_match(document: OwnerTruthSearchDocument, normalized_query:
 def _query_required_evidence_markers(query: str) -> tuple[str, ...]:
     """Return type/object evidence that broad synonym matches must satisfy."""
 
+    if "口味" in query or "饮食" in query:
+        return (*_FOOD_EVIDENCE_MARKERS, "喝", "饮料", "咖啡")
     if any(marker in query for marker in _FOOD_QUERY_MARKERS):
         return _FOOD_EVIDENCE_MARKERS
     if any(marker in query for marker in _EDUCATION_QUERY_MARKERS):

@@ -283,6 +283,7 @@ def _record_input(
         "answerLength": command.answer_length,
         "authorityEpoch": authority_epoch,
         "projectionCheckpoint": checkpoint,
+        "selectedCount": (context_build.get("groundingCounts") or {}).get("selectedCount"),
         "citations": citations,
         "fallbacks": normalized_fallbacks,
     }
@@ -301,6 +302,7 @@ def _payload_hash(record: Mapping[str, Any]) -> str:
             "authorityEpoch": record["authorityEpoch"],
             "projectionCheckpoint": record["projectionCheckpoint"],
             "citations": record["citations"],
+            **({"selectedCount": record["selectedCount"]} if record.get("selectedCount") is not None else {}),
             "fallbacks": record["fallbacks"],
         }
     )
@@ -470,9 +472,9 @@ class PostgresOwnerTruthAnswerCitationRepository:
                     command_payload_hash, context_hash, context_version,
                     context_trace_id_hash,
                     query_hash, query_length, answer_hash, answer_length,
-                    authority_epoch, projection_checkpoint, fallbacks
+                    authority_epoch, projection_checkpoint, fallbacks, selected_count
                 ) VALUES (
-                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
                 )
                 """,
                 self._adapt_params(
@@ -492,6 +494,7 @@ class PostgresOwnerTruthAnswerCitationRepository:
                         normalized["authorityEpoch"],
                         normalized["projectionCheckpoint"],
                         list(normalized["fallbacks"]),
+                        normalized.get("selectedCount"),
                     )
                 ),
             )
@@ -596,7 +599,7 @@ class PostgresOwnerTruthAnswerCitationRepository:
                     context_hash, context_version, context_trace_id_hash,
                     query_hash, query_length,
                     answer_hash, answer_length, authority_epoch,
-                    projection_checkpoint, fallbacks
+                    projection_checkpoint, fallbacks, selected_count
                 FROM owner_truth.answers
                 WHERE vault_id = %s AND id = %s AND owner_subject_id = %s
                 FOR SHARE
@@ -655,6 +658,7 @@ class PostgresOwnerTruthAnswerCitationRepository:
                     else int(row["authority_epoch"])
                 ),
                 "projectionCheckpoint": row["projection_checkpoint"],
+                "selectedCount": row["selected_count"],
                 "citations": citations,
                 "fallbacks": list(fallbacks or []),
             }

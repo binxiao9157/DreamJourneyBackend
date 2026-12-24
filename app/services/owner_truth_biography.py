@@ -173,7 +173,8 @@ def read_composed_model(repository, *, context, model):
                     section['blocks'][i] = apply_composition(block, response)
                     continue
                 except (ValueError, TypeError, KeyError):
-                    pass
+                    # A rejected current artifact must not revive an older draft.
+                    continue
             missing.append((section, i, block))
     history = repository.retained_many(context=context, blocks=[b for _, _, b in missing]) if missing else {}
     for section, i, block in missing:

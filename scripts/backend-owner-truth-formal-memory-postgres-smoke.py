@@ -37,6 +37,7 @@ from app.domain.owner_truth.ontology import OWNER_TRUTH_SCHEMA_VERSION_V2
 from app.domain.owner_truth.source_commands import OwnerTruthCommandContext
 from app.services.owner_truth_candidate_review import OwnerTruthCandidateReviewService
 from app.services.owner_truth_formal_memory import (
+    OwnerTruthFormalMemoryAccessDenied,
     OwnerTruthFormalMemoryConflict,
     OwnerTruthFormalMemoryCorrectionCommand,
     OwnerTruthFormalMemoryError,
@@ -205,6 +206,7 @@ def seed_pending_candidate(
     owner_subject_id: str,
     content: dict[str, Any],
     additional_evidence_source_ids: tuple[str, ...] = (),
+    create_vault: bool = True,
 ) -> str:
     source_id = str(uuid.uuid4())
     candidate_id = str(uuid.uuid4())
@@ -224,10 +226,11 @@ def seed_pending_candidate(
     }
     with psycopg.connect(dsn) as connection:
         with connection.cursor() as cursor:
-            cursor.execute(
-                "INSERT INTO owner_truth.vaults (vault_id, owner_subject_id) VALUES (%s, %s)",
-                (vault_id, owner_subject_id),
-            )
+            if create_vault:
+                cursor.execute(
+                    "INSERT INTO owner_truth.vaults (vault_id, owner_subject_id) VALUES (%s, %s)",
+                    (vault_id, owner_subject_id),
+                )
             cursor.execute(
                 """
                 INSERT INTO owner_truth.sources (
@@ -656,6 +659,14 @@ def verify_source_dependency_projection_boundary(
         revoked == ("rebuilding", "rebuilding", 1, secondary_source_id, 1),
         "secondary evidence mutation must create one OLD-version rebuild request",
     )
+    require(not formal_service.list(context=context, query=OwnerTruthFormalMemoryQuery()).items,
+            "secondary source revocation must hide the memory from the list")
+    try:
+        formal_service.detail(context=context, memory_id=memory_id)
+    except OwnerTruthFormalMemoryAccessDenied:
+        pass
+    else:
+        raise AssertionError("detail must not expose a version hidden from the list")
     try:
         FormalMemoryConversationSnapshotService(store).build(context=context)
     except FormalMemoryConversationSnapshotError:

@@ -1,4 +1,5 @@
 from app.services.echo_reference_grounding import REFERENCE_RULE
+from app.services.echo_formal_evidence import internal_text, verify_answer
 from app.services.echo_provider_timing import observe_echo_http
 import json
 from dataclasses import dataclass, replace
@@ -3226,9 +3227,12 @@ class DeepSeekEchoAnswerProxy:
         generation_context: str,
         persona_scope: str,
         persona_name: str = "",
+        facts: list[str] | None = None,
     ) -> str:
         """Return a bounded, memory-only answer when the model is unavailable."""
 
+        if persona_scope == "personal" and facts is not None:
+            return verify_answer(query, facts).text
         candidates: List[tuple[int, int, str]] = []
         normalized_query = "".join(str(query or "").lower().split())
         query_characters = {
@@ -3243,10 +3247,14 @@ class DeepSeekEchoAnswerProxy:
 
         for position, raw_line in enumerate(str(generation_context or "").splitlines()):
             line = " ".join(raw_line.split()).strip()
-            if not line or line.startswith("[persona]") or line.startswith("[care]"):
+            if not line or line.startswith(("[persona]", "[care]")):
+                continue
+            if persona_scope == "personal" and (
+                not line.startswith(("[archive]", "[kbFact]")) or internal_text(line.partition("]")[2])
+            ):
                 continue
             candidate = cls._fallback_candidate_text(line)
-            if not candidate:
+            if not candidate or (persona_scope == "personal" and not verify_answer(query, [candidate]).indexes):
                 continue
             normalized_candidate = "".join(candidate.lower().split())
             character_score = len(query_characters.intersection(set(normalized_candidate)))
@@ -3257,7 +3265,7 @@ class DeepSeekEchoAnswerProxy:
 
         if candidates:
             _, _, selected = max(candidates, key=lambda item: (item[0], item[1]))
-            selected = selected[:220].rstrip("，,；; ")
+            selected = (selected if persona_scope == "personal" else selected[:220]).rstrip("，,；; ")
             return cls._fallback_spoken_fact(
                 selected,
                 persona_scope=persona_scope,

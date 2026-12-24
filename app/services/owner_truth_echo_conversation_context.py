@@ -20,6 +20,7 @@ from typing import Any, Mapping, Protocol, Sequence
 
 from app.domain.owner_truth.source_commands import OwnerTruthCommandContext
 from app.domain.owner_truth.echo_exclusions import owner_instruction
+from app.services.echo_formal_evidence import internal_text
 
 
 OWNER_TRUTH_ECHO_CONVERSATION_CONTEXT_SCHEMA_VERSION = (
@@ -685,7 +686,8 @@ class OwnerTruthEchoConversationContextService:
             invalid = invalid_evidence(self._store, context, [ref for t in snapshot.turns for ref in t.evidence])
             # A question may quote the same evidence as its now-ineligible answer.
             excluded = {turn.request_id for turn in snapshot.turns
-                        if any(ref in invalid for ref in turn.evidence)}
+                        if any(ref in invalid for ref in turn.evidence)
+                        or (turn.role == "assistant" and internal_text(turn.text))}
             return replace(snapshot, turns=tuple(
                 turn for turn in snapshot.turns if turn.request_id not in excluded
             ))

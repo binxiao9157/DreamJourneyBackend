@@ -14,11 +14,13 @@ from copy import deepcopy
 from hashlib import sha256
 import json
 import logging
+import re
 from time import monotonic_ns
 from typing import Any, Mapping
 
 from app.services.echo_provider_timing import record_echo_duration
 from app.services.echo_reference_grounding import render_reference_context, reference_context
+from app.services.echo_formal_evidence import independent_fragment, relevant_conflict, relevance
 
 from app.domain.owner_truth.formal_fact_eligibility import (
     FormalFactEligibilityError,
@@ -155,13 +157,17 @@ class OwnerTruthContextMaterializationService:
         filtered_context = list(shadow.get("filteredContext") or [])
         fallbacks = list(shadow.get("fallbacks") or [])
         generation_context = _empty_generation_context()
+        needs_review = False
 
         recheck_ns = None
         if state == "ready":
             recheck_started = monotonic_ns()
+            query = str((payload or {}).get("_ownerTruthServerRetrievalQuery") or (payload or {}).get("query") or "")
+            conflicts = {item["memoryVersionId"] for item in filtered_context
+                         if query and item.get("reason") == "unresolved_semantic_conflict"}
             projection = OwnerTruthMemoryProjectionService(self._store).read_for_materialization(
                 context=context,
-                selected_versions={str(item.get("memoryVersionId") or "") for item in selected_context},
+                selected_versions=conflicts | {str(item.get("memoryVersionId") or "") for item in selected_context},
             )
             matches = self._projection_matches_authority(projection=projection, authority=authority)
             recheck_ns = monotonic_ns() - recheck_started
@@ -175,7 +181,23 @@ class OwnerTruthContextMaterializationService:
                 typed_citations, generation_context = self._materialize_selected_context(
                     projection=projection,
                     selected_context=selected_context,
+                    query=query,
                 )
+                if conflicts:
+                    # A visible statement alone must not disclose a hidden alternative.
+                    reviewable = {
+                        entry["citation"]["memoryVersionId"] for entry in projection["entries"]
+                        if entry["citation"]["memoryVersionId"] in conflicts
+                        and entry.get("contentSchemaVersion") in _SUPPORTED_CONTENT_SCHEMA_VERSIONS
+                        and entry.get("memoryKind") in _CONTENT_FIELD_BY_KIND
+                        and relevant_conflict(query, entry)
+                    }
+                    groups = projection["personMemoryModel"]["semanticConsolidation"]["groups"]
+                    needs_review = any(
+                        group["status"] == "conflict" and len(group["supportingMemoryVersionIds"]) >= 2
+                        and reviewable.issuperset(group["supportingMemoryVersionIds"])
+                        for group in groups
+                    )
         else:
             selected_context = []
 
@@ -208,6 +230,7 @@ class OwnerTruthContextMaterializationService:
             "filteredContext": filtered_context,
             "typedCitations": typed_citations,
             "generationContext": generation_context,
+            "needsOwnerReview": needs_review,
             "retrieval": deepcopy(dict(retrieval)),
             "fallbacks": fallbacks,
             "trace": {
@@ -217,6 +240,7 @@ class OwnerTruthContextMaterializationService:
                 "generationContextSourceCount": generation_context["sourceCount"],
                 "generationContextLength": len(generation_context["text"]),
                 "generationContextTruncated": generation_context["truncated"],
+                "generationSkipCounts": generation_context.get("skipCounts", {}),
                 "fallbackCount": len(fallbacks),
                 "retrievalMode": str(retrieval.get("mode") or ""),
                 "retrievalOutcome": str(retrieval.get("outcome") or ""),
@@ -274,6 +298,7 @@ class OwnerTruthContextMaterializationService:
         *,
         projection: Mapping[str, Any],
         selected_context: list[dict[str, Any]],
+        query: str = "",
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         entries = projection.get("entries")
         if not isinstance(entries, list):
@@ -306,6 +331,7 @@ class OwnerTruthContextMaterializationService:
         rendered_entries: list[tuple[dict[str, Any], str]] = []
         rendered_group_ids: set[str] = set()
         rendered_citations: list[list[dict[str, Any]]] = []
+        bodies: list[str] = []
         for selected in selected_context:
             citation, entry = self._resolve_selected_entry(
                 selected=selected,
@@ -318,6 +344,7 @@ class OwnerTruthContextMaterializationService:
             semantic_group = semantic_groups.get(citation["memoryVersionId"])
             if semantic_group is None:
                 rendered_citations.append([citation])
+                bodies.append(self._entry_body(entry))
                 rendered_entries.append(
                     (citation, self._render_entry(entry=entry, citation=citation, include_reference_context=include_reference_context))
                 )
@@ -370,6 +397,7 @@ class OwnerTruthContextMaterializationService:
                     "semantic representative is not part of its evidence"
                 )
             rendered_citations.append(group_citations)
+            bodies.append(str(semantic_group["narrative"]))
             rendered_entries.append(
                 (
                     citation,
@@ -383,16 +411,46 @@ class OwnerTruthContextMaterializationService:
             )
             rendered_group_ids.add(group_id)
 
-        text, source_count, truncated = self._bounded_generation_text(rendered_entries)
-        # Only cite whole context units that actually fit into the model input.
-        typed_citations = [c for group in rendered_citations[:source_count] for c in group]
+        # Keep the original retrieval rank for ties. Never shorten a dependency
+        # across statements or drop its provenance to make the budget.
+        compacted = False
+        for i, (citation, line) in enumerate(rendered_entries):
+            if len(line) > OWNER_TRUTH_CONTEXT_MATERIALIZATION_MAX_CHARS and len(rendered_citations[i]) == 1:
+                fragment = independent_fragment(query, bodies[i])
+                if fragment and bodies[i] in line and not reference_context(entries_by_version[citation["memoryVersionId"]]).get("referential"):
+                    rendered_entries[i] = citation, line.replace(bodies[i], fragment, 1)
+                    bodies[i] = fragment
+                    compacted = True
+        order = list(range(len(rendered_entries)))
+        skip_counts = {}
+        if query and sum(len(line) + 2 for _, line in rendered_entries) - 2 > OWNER_TRUTH_CONTEXT_MATERIALIZATION_MAX_CHARS:
+            # An unresolved pronoun is not an independent substitute for its
+            # potentially omitted antecedent, even when the short text fits.
+            independent = [i for i in order if not (
+                re.search(r"它|他们|她们|^(?:他|她|这个|那个|这所|那所|该)", bodies[i])
+                or any(reference_context(entries_by_version[c["memoryVersionId"]]).get("objectLabel")
+                       in {"它", "他", "她", "这个", "那个", "它们", "他们", "她们"} for c in rendered_citations[i])
+            )]
+            if len(independent) < len(order):
+                skip_counts["dependentReference"] = len(order) - len(independent)
+            order = independent
+            order.sort(key=lambda i: -relevance(query, bodies[i]))
+        text, positions, truncated = self._bounded_generation_text([rendered_entries[i] for i in order])
+        if truncated:
+            skip_counts["overBudget"] = len(order) - len(positions)
+        included = [order[i] for i in positions]
+        selected_positions = {item["memoryVersionId"]: i for i, item in enumerate(selected_context)}
+        typed_citations = [c for i in included for c in rendered_citations[i]]
         return typed_citations, {
             "version": OWNER_TRUTH_CONTEXT_MATERIALIZATION_VERSION,
             "text": text,
             "contentHash": "sha256:" + sha256(text.encode("utf-8")).hexdigest(),
-            "sourceCount": source_count,
+            "sourceCount": len(included),
+            "selectedIndexes": [selected_positions[rendered_entries[i][0]["memoryVersionId"]] for i in included],
+            "factBodies": [bodies[i] for i in included],
             "maxChars": OWNER_TRUTH_CONTEXT_MATERIALIZATION_MAX_CHARS,
-            "truncated": truncated,
+            "truncated": bool(skip_counts) or compacted,
+            "skipCounts": skip_counts,
         }
 
     @staticmethod
@@ -549,7 +607,7 @@ class OwnerTruthContextMaterializationService:
         }, entry
 
     @staticmethod
-    def _render_entry(*, entry: Mapping[str, Any], citation: Mapping[str, Any], include_reference_context: bool = True) -> str:
+    def _entry_body(entry: Mapping[str, Any]) -> str:
         content_schema_version = str(entry.get("contentSchemaVersion") or "")
         if content_schema_version not in _SUPPORTED_CONTENT_SCHEMA_VERSIONS:
             raise OwnerTruthContextMaterializationError("Projection content schema is not supported")
@@ -568,7 +626,12 @@ class OwnerTruthContextMaterializationService:
         content = entry.get("content")
         if not isinstance(content, Mapping):
             raise OwnerTruthContextMaterializationError("Projection entry content must be an object")
-        value = _nonblank_text(content.get(content_field), field=f"Projection content {content_field}")
+        return _nonblank_text(content.get(content_field), field=f"Projection content {content_field}")
+
+    @staticmethod
+    def _render_entry(*, entry: Mapping[str, Any], citation: Mapping[str, Any], include_reference_context: bool = True) -> str:
+        value = OwnerTruthContextMaterializationService._entry_body(entry)
+        memory_kind = entry["memoryKind"]
         return (
             f"[confirmed-memory:{citation['memoryVersionId']}|{memory_kind}]\n"
             f"{value}"
@@ -617,18 +680,18 @@ class OwnerTruthContextMaterializationService:
     @staticmethod
     def _bounded_generation_text(
         rendered_entries: list[tuple[dict[str, Any], str]],
-    ) -> tuple[str, int, bool]:
+    ) -> tuple[str, list[int], bool]:
         lines: list[str] = []
-        source_count = 0
-        truncated = False
-        for _citation, line in rendered_entries:
-            candidate = "\n\n".join([*lines, line])
-            if len(candidate) > OWNER_TRUTH_CONTEXT_MATERIALIZATION_MAX_CHARS:
-                truncated = True
-                break
+        indexes = []
+        remaining = OWNER_TRUTH_CONTEXT_MATERIALIZATION_MAX_CHARS
+        for i, (_citation, line) in enumerate(rendered_entries):
+            cost = len(line) + (2 if lines else 0)
+            if cost > remaining:
+                continue
+            remaining -= cost
             lines.append(line)
-            source_count += 1
-        return "\n\n".join(lines), source_count, truncated
+            indexes.append(i)
+        return "\n\n".join(lines), indexes, len(indexes) < len(rendered_entries)
 
 
 def context_materialization_summary(result: Mapping[str, Any]) -> dict[str, Any]:

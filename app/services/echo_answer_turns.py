@@ -9,6 +9,7 @@ from uuid import uuid4
 from fastapi import HTTPException
 
 from app.services.owner_truth_echo_conversation_context import invalid_evidence
+from app.services.echo_formal_evidence import internal_text
 
 
 def _deny(code, status=409):
@@ -127,7 +128,7 @@ class EchoTurn:
             _deny("echoTurnNotFound", 404)
         body = row["body"]
         if row["state"] == "answered":
-            if invalid_evidence(self.store, self.context, body["evidence"]):
+            if internal_text(body["answer"]["text"]) or invalid_evidence(self.store, self.context, body["evidence"]):
                 _deny("echoEvidenceChanged")
             if last["ordinal"] != row["ordinal"] and (
                 body.get("delivery") not in {"displayed", "completed"}

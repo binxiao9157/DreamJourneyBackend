@@ -367,7 +367,14 @@ class ContextPacketBuilder:
         if len(generation_text) > int(generation["maxChars"]):
             raise ValueError("owner truth generation context exceeds maxChars")
 
-        selected_for_generation = selected_context[:source_count]
+        indexes = generation.get("selectedIndexes")
+        if indexes is None and source_count in (0, len(selected_context)):
+            indexes = list(range(source_count))
+        if (not isinstance(indexes, list) or len(indexes) != source_count
+                or any(type(i) is not int or not 0 <= i < len(selected_context) for i in indexes)
+                or len(set(indexes)) != source_count):
+            raise ValueError("invalid owner truth source positions")
+        selected_for_generation = [selected_context[i] for i in indexes]
         source_refs = [
             {
                 "source": "ownerTruthMemoryProjection",

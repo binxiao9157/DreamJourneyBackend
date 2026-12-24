@@ -165,6 +165,29 @@ class FormalMemoryMarkdownExportAPITests(unittest.TestCase):
         )
         return str(result.memory_activation.memory_id)
 
+    def test_revocation_after_generation_invalidates_download_and_token(self):
+        from app.domain.owner_truth.projection_rights import OwnerTruthProjectionRightsRevisionCommand, ProjectionRightsState
+        owner, headers, session = self._login("13800139971")
+        vault = f"vault-{uuid4()}"
+        self._activate(vault_id=vault, owner_id=owner, summary="不得撤权后下载")
+        def auth():
+            return self._policy_headers(headers, session_id=session, feature="formalMemoryMarkdownExport")
+        path = f"/v2/vaults/{vault}/memory-exports/jobs"
+        created = client.post(path, headers=auth(), json={"requestKey":"revoke-test", "exportType":"formalMemoryMarkdown"})
+        job_id = created.json()["jobId"]
+        url = path + "/" + job_id
+        token = client.post(url + "/download-credential", headers=auth(), json={}).json()["downloadToken"]
+        context = OwnerTruthCommandContext(vault_id=vault, owner_subject_id=owner, actor_subject_id=owner)
+        main_module.store.owner_truth_projection_rights_repository().record(
+            context=context, command=OwnerTruthProjectionRightsRevisionCommand(
+                command_id="revoke", authority_epoch=0, expected_revision=0,
+                state=ProjectionRightsState.REVOKED, event_hash="a"*64))
+        result = client.get(url + "/download", headers={**auth(), "X-DreamJourney-Export-Token":token})
+        self.assertEqual(result.status_code, 409)
+        self.assertNotIn("不得撤权后下载", result.text)
+        self.assertEqual(client.get(url, headers=auth()).json()["status"], "expired")
+        self.assertEqual(client.post(url + "/download-credential", headers=auth(), json={}).status_code, 409)
+
     def test_owner_downloads_only_current_memory_with_one_time_credential(self) -> None:
         owner_id, headers, session_id = self._login("13800139971")
         other_id, other_headers, other_session_id = self._login("13800139972")

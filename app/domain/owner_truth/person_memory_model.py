@@ -908,28 +908,11 @@ def _sentences(records: list[dict[str, Any]]) -> list[str]:
     return _unique(record["narrative"].rstrip("。！？!?；;") for record in records)
 
 
-def _block_text(records: list[dict[str, Any]], *, block_index: int) -> str:
+def _block_text(records: list[dict[str, Any]]) -> str:
     sentences = _sentences(records)
     if not sentences:
         raise PersonMemoryModelError("biography block has no readable memory")
-    opening = "在我的人生记录里，" if block_index == 0 else "后来，"
-    body = "。".join(sentences)
-    people = _unique(
-        item["value"]
-        for record in records
-        for item in record["facetEvidence"].get("people", [])
-    )
-    values = _unique(
-        item["value"]
-        for record in records
-        for item in record["facetEvidence"].get("values", [])
-    )
-    closing: list[str] = []
-    if people:
-        closing.append(f"{'、'.join(people[:3])}也因此成为这段生命经历里重要的人")
-    if values:
-        closing.append(f"这些片段让我一直看重{'、'.join(values[:3])}")
-    return opening + body + "。" + ("。".join(closing) + "。" if closing else "")
+    return "。".join(sentences) + "。"
 
 
 def _biography_projection(records: list[dict[str, Any]], source_fingerprint: str) -> dict[str, Any]:
@@ -972,7 +955,9 @@ def _biography_section(section: Mapping[str, Any]) -> dict[str, Any]:
     chapter while retaining the exact prior text/evidence for other chapters.
     """
 
-    section_records = list(section["records"])
+    from .person_biography import ordering
+
+    section_records = sorted(section["records"], key=ordering)
     blocks: list[dict[str, Any]] = []
     for index in range(0, len(section_records), _MAX_BLOCK_MEMORIES):
         chunk = section_records[index : index + _MAX_BLOCK_MEMORIES]
@@ -980,7 +965,7 @@ def _biography_section(section: Mapping[str, Any]) -> dict[str, Any]:
             {
                 "blockId": f"block-{_digest([version_id for item in chunk for version_id in item['supportingMemoryVersionIds']])[:24]}",
                 "blockType": "narrative",
-                "text": _block_text(chunk, block_index=len(blocks)),
+                "text": _block_text(chunk),
                 "facets": [
                     facet
                     for facet in OWNER_TRUTH_SEMANTIC_FACETS
@@ -998,26 +983,7 @@ def _biography_section(section: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _biography_overview(records: list[dict[str, Any]]) -> str | None:
-    people = Counter(
-        item["value"]
-        for record in records
-        for item in record["facetEvidence"].get("people", [])
-    )
-    values = Counter(
-        item["value"]
-        for record in records
-        for item in record["facetEvidence"].get("values", [])
-    )
-    overview_parts = ["这是一份由我亲自确认的记忆持续整理而成的人生记录"]
-    if people:
-        overview_parts.append(
-            f"{'、'.join(value for value, _ in people.most_common(4))}是故事中反复出现的重要人物"
-        )
-    if values:
-        overview_parts.append(
-            f"{'、'.join(value for value, _ in values.most_common(4))}构成了我许多选择背后的坚持"
-        )
-    return "。".join(overview_parts) + "。" if records else None
+    return "这是一份由我亲自确认的记忆持续整理而成的人生记录。" if records else None
 
 
 def _biography_document(

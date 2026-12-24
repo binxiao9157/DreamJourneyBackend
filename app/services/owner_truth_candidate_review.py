@@ -1252,6 +1252,14 @@ class InMemoryOwnerTruthCandidateReviewRepository:
             content_hash=(str(record["contentHash"]) if record.get("contentHash") else None),
         )
 
+    def formal_read_revision(self, *, context: OwnerTruthCommandContext) -> tuple[int, int]:
+        """Read epoch and edit sequence together; empty fixtures have no vault yet."""
+        _assert_owner_context(context)
+        with self._lock:
+            if context.vault_id not in self._vault_states:
+                return 0, 0
+            return self._vault_states[context.vault_id][2], self.memory_revision(context=context)
+
     def memory_revision(self, *, context: OwnerTruthCommandContext) -> int:
         """Read the monotonic current-formal revision without exposing facts."""
 
@@ -1449,6 +1457,7 @@ class InMemoryOwnerTruthCandidateReviewRepository:
                 "sourceId": plan.source_id,
                 "sourceVersion": plan.source_version,
             }
+            self._memory_revisions[context.vault_id] = self._memory_revisions.get(context.vault_id, 0) + 1
             return OwnerTruthMemoryActivationResult(
                 outcome="created",
                 receipt_id=plan.receipt_id,
@@ -3643,6 +3652,12 @@ class PostgresOwnerTruthCandidateReviewRepository:
                         plan.receipt_id,
                     )
                 ),
+            )
+            cursor.execute(
+                """INSERT INTO owner_truth.memory_revisions (vault_id, revision) VALUES (%s, 1)
+                   ON CONFLICT (vault_id) DO UPDATE
+                   SET revision = owner_truth.memory_revisions.revision + 1, updated_at = now()""",
+                (context.vault_id,),
             )
         return OwnerTruthMemoryActivationResult(
             outcome="created",

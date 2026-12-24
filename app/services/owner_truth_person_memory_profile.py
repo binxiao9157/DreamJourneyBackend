@@ -8,11 +8,14 @@ audit; they are not the primary reading experience.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass, replace
 from hashlib import sha256
 import json
 import re
-from threading import RLock
+from threading import RLock, Timer
+from time import monotonic
+from weakref import ref
 from typing import Any, Iterable, Mapping
 
 from app.domain.owner_truth.person_memory_model import (
@@ -26,6 +29,8 @@ from app.domain.owner_truth.person_memory_model import (
 from app.domain.owner_truth.source_commands import OwnerTruthCommandContext
 from app.services.owner_truth_formal_memory import (
     OwnerTruthFormalMemory,
+    OwnerTruthFormalMemoryAccessDenied,
+    OwnerTruthFormalMemoryConflict,
     OwnerTruthFormalMemoryCursor,
     OwnerTruthFormalMemoryError,
     OwnerTruthFormalMemoryQuery,
@@ -72,16 +77,54 @@ class _ProfileCacheEntry:
 
     source_fingerprint: str
     profile: "OwnerTruthPersonMemoryProfile"
+    expires: float = 0
+    size: int = 0
 
 
 class _OwnerTruthPersonMemoryProfileCache:
-    def __init__(self) -> None:
+    def __init__(self, *, capacity=24, byte_limit=16 * 1024 * 1024, ttl=300) -> None:
         self._lock = RLock()
-        self._entries: dict[tuple[str, str], _ProfileCacheEntry] = {}
+        self._entries = OrderedDict()
+        self._capacity, self._limit, self._ttl = capacity, byte_limit, ttl
+        self.size = self.evictions = self.hits = self.reads = 0
+        self._timer = None
+
+    def _remove(self, key):
+        self.size -= self._entries.pop(key).size
+        self.evictions += 1
+
+    def invalidate(self, context, *, fingerprint=None):
+        with self._lock:
+            key = (context.vault_id, context.owner_subject_id)
+            entry = self._entries.get(key)
+            if entry is not None and (fingerprint is None or entry.source_fingerprint == fingerprint):
+                self._remove(key)
+
+    def _expire(self):
+        now = monotonic()
+        for key in [k for k, v in self._entries.items() if v.expires <= now]:
+            self._remove(key)
+        if self._entries and not self._timer:
+            weak_cache = ref(self)
+            def sweep():
+                cache = weak_cache()
+                if cache is not None:
+                    with cache._lock:
+                        cache._timer = None
+                        cache._expire()
+            delay = min(entry.expires for entry in self._entries.values()) - now
+            self._timer = Timer(delay, sweep)
+            self._timer.daemon = True
+            self._timer.start()
 
     def get(self, *, vault_id: str, owner_subject_id: str) -> _ProfileCacheEntry | None:
         with self._lock:
-            return self._entries.get((vault_id, owner_subject_id))
+            self._expire()
+            key = (vault_id, owner_subject_id)
+            self.reads += 1
+            if key in self._entries:
+                self._entries.move_to_end(key)
+            return self._entries.get(key)
 
     def put(
         self,
@@ -89,9 +132,23 @@ class _OwnerTruthPersonMemoryProfileCache:
         vault_id: str,
         owner_subject_id: str,
         entry: _ProfileCacheEntry,
+        expected: _ProfileCacheEntry | None,
     ) -> None:
+        size = len(json.dumps([entry.profile.memory_model, entry.profile.public_contract()],
+                              ensure_ascii=False, separators=(",", ":")).encode())
         with self._lock:
-            self._entries[(vault_id, owner_subject_id)] = entry
+            key = (vault_id, owner_subject_id)
+            if self._entries.get(key) is not expected:
+                return
+            if key in self._entries:
+                self._remove(key)
+            if size > self._limit or self._capacity <= 0:
+                return
+            while len(self._entries) >= self._capacity or self.size + size > self._limit:
+                self._remove(next(iter(self._entries)))
+            self._entries[key] = replace(entry, expires=monotonic() + self._ttl, size=size)
+            self.size += size
+            self._expire()
 
 
 @dataclass(frozen=True)
@@ -149,6 +206,7 @@ class OwnerTruthPersonMemoryProfile:
             "memoryCount": self.memory_count,
             "sourceFingerprint": self.source_fingerprint or None,
             "derivationState": self.derivation_state,
+            "contentCurrent": True,
             "staleReason": self.stale_reason,
             "rebuildMode": self.rebuild_mode,
             "affectedDimensions": list(self.affected_dimensions),
@@ -339,16 +397,42 @@ class OwnerTruthPersonMemoryProfileService:
         self._cache = cache
 
     def read(self, *, context: OwnerTruthCommandContext) -> OwnerTruthPersonMemoryProfile:
+        for attempt in range(2):
+            try:
+                return self._read_current(context=context)
+            except OwnerTruthFormalMemoryAccessDenied:
+                self._cache.invalidate(context)
+                raise
+            except OwnerTruthFormalMemoryConflict:
+                if attempt:
+                    raise
+
+    def _fingerprint(self, entries, bindings, revision):
+        from app.domain.owner_truth.person_biography import ALGORITHM, PROMPT_VERSION, PHOTO_GROUPING_VERSION, digest
+        from app.domain.owner_truth.biography_object_links import RULE_VERSION
+        rules = ALGORITHM + PROMPT_VERSION + RULE_VERSION + PHOTO_GROUPING_VERSION + self._composition_config + digest(bindings) if self._biography_topics else "legacy"
+        return sha256((_profile_source_fingerprint(entries) + revision + PERSON_MEMORY_MODEL_ALGORITHM_VERSION + rules).encode()).hexdigest()
+
+    def _read_current(self, *, context):
+        revision = self._formal_memory.revision(context=context, derived=True)
         memories = self._all_current_memories(context=context)
         if memories:
             require_owner_truth_derived_memory_access(store=self._store, context=context)
         entries = tuple(_person_model_entry(item) for item in memories)
         bindings = self._confirmed_biography_bindings(context=context, entries=entries)
-        source_fingerprint = _profile_source_fingerprint(entries)
-        from app.domain.owner_truth.person_biography import ALGORITHM, PROMPT_VERSION, MODEL_CONFIG_VERSION, PHOTO_GROUPING_VERSION, digest
-        from app.domain.owner_truth.biography_object_links import RULE_VERSION
-        source_fingerprint = sha256((source_fingerprint + PERSON_MEMORY_MODEL_ALGORITHM_VERSION +
-            (ALGORITHM + PROMPT_VERSION + RULE_VERSION + PHOTO_GROUPING_VERSION + self._composition_config + digest(bindings) if self._biography_topics else "legacy")).encode()).hexdigest()
+        source_fingerprint = self._fingerprint(entries, bindings, revision)
+
+        def check_current():
+            current_bindings = self._confirmed_biography_bindings(context=context, entries=entries)
+            current_revision = self._formal_memory.revision(context=context, derived=True)
+            if self._fingerprint(entries, current_bindings, current_revision) != source_fingerprint:
+                raise OwnerTruthFormalMemoryConflict("profile source changed")
+
+        def checked(profile):
+            result = self._with_composition(profile, context=context)
+            check_current()
+            return result
+
         cached = self._cache.get(
             vault_id=context.vault_id,
             owner_subject_id=context.owner_subject_id,
@@ -356,13 +440,14 @@ class OwnerTruthPersonMemoryProfileService:
         if cached is not None and cached.source_fingerprint == source_fingerprint:
             # Current rights were checked above. A byte-identical current fact
             # set needs no fresh full-document derivation.
-            return self._with_composition(replace(
+            self._cache.hits += 1
+            return checked(replace(
                 cached.profile,
                 derivation_state="ready",
                 stale_reason=None,
                 rebuild_mode="unchanged",
                 affected_dimensions=(),
-            ), context=context)
+            ))
         try:
             if cached is None or bool(cached.profile.memory_model.get("biographyProjection", {}).get("algorithmVersion")) != self._biography_topics:
                 memory_model = build_person_memory_model(entries, biography_topics=self._biography_topics, biography_model_config=self._composition_config, biography_bindings=bindings)
@@ -428,12 +513,22 @@ class OwnerTruthPersonMemoryProfileService:
                 memory_model=memory_model, source_fingerprint=source_fingerprint,
                 derivation_state="stale", stale_reason="derivationFailed", rebuild_mode="staleFallback",
             )
-        self._cache.put(
-            vault_id=context.vault_id,
-            owner_subject_id=context.owner_subject_id,
-            entry=_ProfileCacheEntry(source_fingerprint=source_fingerprint, profile=profile),
-        )
-        return self._with_composition(profile, context=context)
+        result = checked(profile)
+        if profile.derivation_state == "ready":
+            self._cache.put(
+                vault_id=context.vault_id,
+                owner_subject_id=context.owner_subject_id,
+                entry=_ProfileCacheEntry(source_fingerprint=source_fingerprint, profile=profile),
+                expected=cached,
+            )
+            # Serializing a large profile can race with a correction. Do not
+            # evict another reader's newer entry when discarding our result.
+            try:
+                check_current()
+            except OwnerTruthFormalMemoryConflict:
+                self._cache.invalidate(context, fingerprint=source_fingerprint)
+                raise
+        return result
 
     def _confirmed_biography_bindings(self, *, context, entries):
         factory = getattr(self._store, "owner_truth_biography_repository", None)

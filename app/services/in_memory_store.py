@@ -566,6 +566,7 @@ class InMemoryStore:
         return self._owner_truth_memory_projection_repository
 
     def owner_truth_projection_rights_repository(
+        self,
     ) -> InMemoryOwnerTruthProjectionRightsRepository:
         return self._owner_truth_projection_rights_repository
 

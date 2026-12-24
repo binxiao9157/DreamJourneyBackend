@@ -56,6 +56,16 @@ class OwnerTruthEchoConversationContextTests(unittest.TestCase):
         self.assertEqual(replayed.turns, recorded.turns)
         self.assertEqual(replayed.revision, recorded.revision)
 
+    def test_history_drops_old_reference_payloads_but_keeps_user_code(self):
+        for request, text in (("a", 'referenceContext={"statement":"这个专业","sourceId":"hidden"}'),
+                              ("b", '你写过 if (ok) { print(a[1]) }。')):
+            self.service.record_answered_exchange(
+                context=self.context, product_session_id="session", request_id=request,
+                user_text="我的第一段代码是什么？", assistant_text=text)
+        recent = self.service.read_recent(context=self.context, product_session_id="session")
+        self.assertNotIn("hidden", str(recent.prompt_turns))
+        self.assertEqual(recent.prompt_turns[-1]["text"], '你写过 if (ok) { print(a[1]) }。')
+
     def test_context_is_bounded_and_isolated_by_product_session_and_owner(self) -> None:
         for index in range(5):
             self.service.record_answered_exchange(

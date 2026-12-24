@@ -230,6 +230,7 @@ class OwnerTruthAnswerCitationReadResult:
     projection_state: str
     citations: tuple[Mapping[str, Any], ...]
     fallbacks: tuple[str, ...]
+    selected_count: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "answer_id", _uuid(self.answer_id, field="answer_id"))
@@ -818,6 +819,7 @@ class OwnerTruthAnswerCitationReadService:
             current_projection_checkpoint=projection_checkpoint,
             projection_state=projection_state,
             citations=tuple(rows),
+            selected_count=answer.get("selectedCount"),
             fallbacks=tuple(_nonblank_text(item, field="fallback") for item in fallbacks),
         )
 
@@ -869,6 +871,8 @@ def answer_citation_read_summary(result: OwnerTruthAnswerCitationReadResult) -> 
         "projectionState": result.projection_state,
         "citationCount": result.citation_count,
         "currentCitationCount": result.current_citation_count,
+        **({"selectedCount": result.selected_count, "adoptedCount": result.citation_count,
+            "returnedCount": result.citation_count} if result.selected_count is not None else {}),
         "citations": [deepcopy(dict(item)) for item in result.citations],
         "fallbacks": list(result.fallbacks),
     }

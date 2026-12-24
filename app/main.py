@@ -85,9 +85,13 @@ from app.services.data_export_jobs import (
     public_data_export_download_credential,
     public_data_export_job,
 )
+from app.services.echo_formal_evidence import (
+    asks_personal_fact, internal_text, short_location_supported as _short_location_supported, verify_answer,
+)
 from app.services.formal_memory_markdown_export import (
     FORMAL_MEMORY_MARKDOWN_MIME_TYPE,
     FormalMemoryMarkdownExportError,
+    formal_export_current,
     formal_memory_markdown_download,
     materialize_formal_memory_markdown_export_job,
 )
@@ -8938,6 +8942,7 @@ def _load_formal_memory_markdown_job_or_raise(
     job_id: str,
     *,
     context: OwnerTruthCommandContext,
+    request: Request,
     include_artifact: bool = False,
 ) -> Dict[str, Any]:
     job = store.get_data_export_job(
@@ -8954,13 +8959,18 @@ def _load_formal_memory_markdown_job_or_raise(
             status_code=404,
             detail={"code": "formalMemoryExportJobNotFound"},
         )
-    if job.get("status") != "expired" and is_data_export_job_expired(job):
+    if job.get("status") != "expired" and (is_data_export_job_expired(job) or (
+        job.get("status") == "ready" and not formal_export_current(store, context, job.get("manifest"))
+    )):
         expired = store.expire_data_export_job(
             job_id,
             owner_user_id=context.owner_subject_id,
             updated_at=datetime.now(timezone.utc).isoformat(),
         )
         job = expired.get("job") or job
+        if job.get("status") == "expired":
+            # Keep the revocation even when the download is rejected with 409.
+            request.state.commit_security_attempt = True
     return job
 
 
@@ -8997,6 +9007,8 @@ def create_formal_memory_markdown_export_job(
         ) from exc
     result = store.create_data_export_job(record)
     job = result["job"]
+    if job.get("status") == "ready":
+        job = _load_formal_memory_markdown_job_or_raise(str(job["id"]), context=context, request=request)
     if job.get("status") == "queued":
         background_tasks.add_task(
             _materialize_formal_memory_markdown_job,
@@ -9016,7 +9028,7 @@ def read_formal_memory_markdown_export_job(
     job_id: str,
 ) -> Dict[str, Any]:
     context = _formal_memory_markdown_export_context(request, vault_id=vault_id)
-    job = _load_formal_memory_markdown_job_or_raise(job_id, context=context)
+    job = _load_formal_memory_markdown_job_or_raise(job_id, context=context, request=request)
     return public_data_export_job(job)
 
 
@@ -9033,7 +9045,7 @@ def retry_formal_memory_markdown_export_job(
 ) -> Dict[str, Any]:
     context = _formal_memory_markdown_export_context(request, vault_id=vault_id)
     _active_data_export_user_or_raise(context.owner_subject_id)
-    current = _load_formal_memory_markdown_job_or_raise(job_id, context=context)
+    current = _load_formal_memory_markdown_job_or_raise(job_id, context=context, request=request)
     if current.get("status") == "expired":
         raise HTTPException(
             status_code=409,
@@ -9067,7 +9079,7 @@ def cancel_formal_memory_markdown_export_job(
     job_id: str,
 ) -> Dict[str, Any]:
     context = _formal_memory_markdown_export_context(request, vault_id=vault_id)
-    _load_formal_memory_markdown_job_or_raise(job_id, context=context)
+    _load_formal_memory_markdown_job_or_raise(job_id, context=context, request=request)
     result = store.cancel_data_export_job(
         job_id,
         owner_user_id=context.owner_subject_id,
@@ -9090,7 +9102,7 @@ def issue_formal_memory_markdown_download_credential(
 ) -> JSONResponse:
     context = _formal_memory_markdown_export_context(request, vault_id=vault_id)
     _active_data_export_user_or_raise(context.owner_subject_id)
-    job = _load_formal_memory_markdown_job_or_raise(job_id, context=context)
+    job = _load_formal_memory_markdown_job_or_raise(job_id, context=context, request=request)
     if job.get("status") != "ready":
         raise HTTPException(
             status_code=409,
@@ -9136,6 +9148,7 @@ def download_formal_memory_markdown_export(
     job = _load_formal_memory_markdown_job_or_raise(
         job_id,
         context=context,
+        request=request,
         include_artifact=True,
     )
     if job.get("status") != "ready":
@@ -9167,6 +9180,11 @@ def download_formal_memory_markdown_export(
             status_code=401,
             detail={"code": "formalMemoryExportDownloadCredentialInvalid"},
         )
+    if not formal_export_current(store, context, job.get("manifest")):
+        store.expire_data_export_job(job_id, owner_user_id=context.owner_subject_id,
+                                     updated_at=datetime.now(timezone.utc).isoformat())
+        request.state.commit_security_attempt = True
+        raise HTTPException(status_code=409, detail={"code": "formalMemoryExportChanged"})
     encoded_filename = quote(filename, safe="")
     return Response(
         content=data,
@@ -18093,62 +18111,6 @@ def _legacy_gap_phrase(text: str) -> bool:
     )
 
 
-def _short_location_supported(first: str, query: str, evidence: str) -> Optional[bool]:
-    """Protect a short place answer only for a single, completed recovery.
-
-    This does not produce an answer. Shortening the general overlap test to
-    two characters would also accept a guess, or another object's location.
-    """
-    reply = re.fullmatch(
-        r"是?(?:从|在)([\u3400-\u9fff]{2,10}?)[里中]?找(?:到|着|出来)(?:的|了)?", first
-    )
-    question = re.search(
-        r"的([\u3400-\u9fff]{2,10}?)[，,]?(?:最后)?是?[从在]?哪(?:儿|里)找", query
-    )
-    if not reply or not question:
-        return None
-    item, place = question[1], reply[1]
-    if place in query or evidence.count(item) != 1:
-        return False
-    line = next(line for line in evidence.splitlines() if item in line)
-    # A negation in a separate fact need not negate a completed answer.
-    # Keep a direct affirmative clause unless the account is corrected.
-    if re.search(r"更正|其实|才发现|改口|[?？]", line):
-        return False
-    direct = re.search(
-        rf"[从在]{place}[里中]?找[到着出]了{item}(?=$|[，,。；;！])", line
-    )
-    if direct:
-        prefix = line[:direct.start()]
-        return (
-            (not prefix or prefix.startswith("我") or prefix.endswith("我"))
-            and not re.search(r"没|未|不|差点|险些|假如|如果|怀疑|以为|猜|可能|梦见|听说|希望", prefix)
-            and not re.search(r"并非|认错|不是|弄错|记错", line[direct.end():])
-        )
-    if re.search(r"没|未|不|差点|险些|假如|如果|怀疑", line):
-        return False
-    loss = re.match(
-        rf"^(?:\d{{4}}年[，,])?(?:我把(?:[\u3400-\u9fff]{{1,6}}(?:的|那[个件只块本把]))?)?"
-        rf"{item}弄?(?:掉进|落入|掉入|落在)了?{place}[里中]?[，,。]",
-        line,
-    )
-    if not loss:
-        return False
-    # Only an explicit recovery in the next sentence counts. Ignore a
-    # trailing reported belief as evidence, never an alternative outcome.
-    result = line[loss.end():].rstrip("。！")
-    if re.search(r"[。！？]|可能|假如|怀疑|听说|如果|原来|别的|另一", result):
-        return False
-    outcome = re.sub(r"[，,][^，,]*(?:以为|误认|猜测)[^，,]+$", "", result)
-    if re.search(r"在|从|移|又|把|以为|猜", outcome):
-        return False
-    return bool(re.fullmatch(
-        r"(?:后来|终于|清理时|翻找时|整理时)?找[到着]了"
-        r"|(?:[^，,找]{1,32}[，,])?找[到着]的时候[^，,]+",
-        outcome,
-    ))
-
-
 def _has_answer_before_legacy_gap(text: str, query: str, context: str) -> bool:
     """Guard against erasing a partial reply, not a test of semantic truth."""
     first, end, rest = text.partition("。")
@@ -18333,6 +18295,20 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
         else ""
     ).strip() or "ownerTruthRetrievalUnavailable"
 
+    formal = owner_truth_materialization if persona_scope == "personal" and not instruction else None
+    if formal and not explicit_public_search and asks_personal_fact(query):
+        requires_authorized_memory = True
+    material = (formal or {}).get("generationContext") or {}
+    facts = material.get("factBodies", [])
+    selected = (formal or {}).get("selectedContext", [])
+    question = retrieval_query if query == retrieval_query else retrieval_query + "；" + query
+    reason = ""
+    if formal and provider_effects_allowed and not owner_truth_retrieval_fallback:
+        if formal.get("needsOwnerReview") and requires_authorized_memory:
+            reason = "ownerReviewRequired"
+        elif not facts and material.get("truncated") and selected and requires_authorized_memory:
+            reason = "evidenceOverBudget"
+
     dialogue_enabled = bool(
         settings.owner_truth_memory_dialogue_enabled
         and persona_scope == "personal"
@@ -18382,6 +18358,11 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
         answer_text = "记忆检索服务暂时无法检索已确认的正式记忆，请稍后重试。"
         provider = "owner-truth-grounding-policy"
         fallback_reason = owner_truth_retrieval_fallback_reason
+    elif reason:
+        answer_text = ("相关记忆有不同说法，请先核对正式记忆。" if reason == "ownerReviewRequired"
+                       else "相关记忆较长，暂时无法完整核对。请缩小问题范围后再试。")
+        provider = "owner-truth-grounding-policy"
+        fallback_reason = reason
     elif (
         provider_effects_allowed
         and owner_truth_query_gap
@@ -18487,7 +18468,8 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
                 answer_service_fallback = True
             else:
                 answer_text = proxy.fallback_answer(
-                    query=query,
+                    query=question if formal else query,
+                    facts=facts if formal else None,
                     generation_context=str(generation.get("text") or ""),
                     persona_scope=str(persona.get("personaScope") or "personal"),
                     persona_name=str(payload.get("personaName") or ""),
@@ -18551,6 +18533,24 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
             and _has_answer_before_legacy_gap(answer_text, query, str(generation.get("text") or ""))
         )
         gap_reason = "legacy_gap" if memory_gap else "legacy_partial"
+    if formal and provider in {"deepseek", "memory-extractive-fallback"} and not memory_gap:
+        # Check the final text (including post-processing and timeouts) before
+        # creating a single citation, history record or playback receipt.
+        required = requires_authorized_memory or (retrieval_query != query and bool(facts))
+        if len(facts) != len(citations):
+            answer_text = "回响服务暂时不可用，请稍后再试。"
+            provider, fallback_reason = "service-fallback", "formalEvidenceMismatch"
+            answer_service_fallback = True
+        elif facts:
+            verified = verify_answer(question, facts, answer_text, required=required)
+            answer_text, reason = verified.text, verified.reason
+            citations = [citations[i] for i in verified.indexes]
+            memory_gap = reason == "missingField"
+        elif internal_text(answer_text):
+            answer_text = "回响服务暂时不可用，请稍后再试。"
+            provider, fallback_reason = "service-fallback", "invalidFormalAnswer"
+            answer_service_fallback = True
+        has_memory_citations = bool(citations)
     if memory_gap and provider_effects_allowed:
         if persona_scope == "family":
             answer_text = (
@@ -18558,6 +18558,8 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
                 "如果你愿意，可以讲讲相关的故事，再交给档案所有者确认。"
             )
             memory_handoff = "familyContribution"
+        elif reason == "missingField":
+            memory_handoff = "ownerInterview"
         else:
             answer_text = (
                 "关于这件事，我目前还了解得不够清楚。"
@@ -18566,10 +18568,11 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
             memory_handoff = "ownerInterview"
     else:
         memory_handoff = "none"
-    if owner_truth_retrieval_fallback or answer_service_fallback:
+    if owner_truth_retrieval_fallback or answer_service_fallback or reason in {"ownerReviewRequired", "evidenceOverBudget"}:
         citations = []
         memory_outcome = "fallback"
         memory_handoff = "none"
+        reason = reason or "serviceFailure"
     elif memory_gap:
         citations = []
         memory_outcome = "gap"
@@ -18578,6 +18581,10 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
     else:
         memory_outcome = "notApplicable"
     answer_id = "ans_" + secrets.token_hex(12)
+    adopted_refs = {c["refId"] for c in citations}
+    adopted = [s for s in selected if s["refId"] in adopted_refs]
+    grounding_counts = {"selectedCount": len(selected), "adoptedCount": len(adopted),
+                        "returnedCount": len(citations)} if formal else {}
     if (
         owner_truth_audit_context is not None
         and isinstance(owner_truth_materialization, Mapping)
@@ -18592,7 +18599,8 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
                         answer_text=answer_text,
                         context_trace_id=str(packet.get("traceId") or ""),
                     ),
-                    context_build=owner_truth_materialization,
+                    context_build=({**formal, "selectedContext": adopted,
+                                    "groundingCounts": grounding_counts} if formal else owner_truth_materialization),
                 )
             answer_id = audit.answer_id
         except OwnerTruthMemoryProjectionError as error:
@@ -18600,8 +18608,8 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
 
     if provider == "deepseek" and persona_scope == "personal" and requires_authorized_memory:
         logger.info(
-            "echoGrounding reason=%s selected=%d returned=%d",
-            gap_reason, len(raw_source_refs), len(citations),
+            "echoGrounding reason=%s selected=%d adopted=%d returned=%d",
+            gap_reason, len(selected), len(adopted), len(citations),
         )
 
     conversation_context_summary = None
@@ -18662,6 +18670,8 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
             "schemaVersion": "echo-memory-grounding-v1",
             "outcome": memory_outcome,
             "handoff": memory_handoff,
+            **grounding_counts,
+            **({"reason": reason} if formal and reason else {}),
         },
         "conversationContext": conversation_context_summary,
         "publicInformation": public_information.public_metadata(),

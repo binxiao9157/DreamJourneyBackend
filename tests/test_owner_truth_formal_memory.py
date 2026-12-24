@@ -70,14 +70,20 @@ class OwnerTruthFormalMemoryTests(unittest.TestCase):
         self.review = OwnerTruthCandidateReviewService(self.store)
         self.service = OwnerTruthFormalMemoryService(self.store)
 
-    def _activate(self, summary: str, *, place: str, created_at: str, v5: bool = False) -> tuple[str, str]:
+    def _activate(self, summary: str, *, place: str, created_at: str, v5: bool = False,
+                  kind: MemoryKind = MemoryKind.EXPERIENCE) -> tuple[str, str]:
         source_id = str(uuid4())
         candidate_id = str(uuid4())
         content = _content(summary, place=place)
         schema = OWNER_TRUTH_SCHEMA_VERSION_V5 if v5 else OWNER_TRUTH_SCHEMA_VERSION_V2
         if v5:
+            fields = {
+                MemoryKind.EXPERIENCE: {"event": summary},
+                MemoryKind.KNOWLEDGE: {"statement": summary},
+                MemoryKind.EMOTION: {"expression": summary, "emotion": "开心"},
+            }
             content = enrich_memory_payload_v5(
-                kind=MemoryKind.EXPERIENCE, payload={"event": summary, "facets": content["facets"]},
+                kind=kind, payload={**fields[kind], "facets": content["facets"]},
                 memory_subject_id=self.context.owner_subject_id, claim_subject_id=self.context.owner_subject_id,
             )
         candidate = OwnerTruthCandidateSnapshot(
@@ -85,7 +91,7 @@ class OwnerTruthFormalMemoryTests(unittest.TestCase):
             vault_id=self.context.vault_id,
             owner_subject_id=self.context.owner_subject_id,
             source_id=source_id,
-            memory_kind=MemoryKind.EXPERIENCE,
+            memory_kind=kind,
             perspective_type=PerspectiveType.FIRST_PERSON,
             epistemic_status=EpistemicStatus.RECALLED,
             sensitivity=SensitivityLevel.STANDARD,
@@ -97,7 +103,7 @@ class OwnerTruthFormalMemoryTests(unittest.TestCase):
             content_schema_version=schema,
             payload={
                 "schemaVersion": "owner-truth-candidate-v1",
-                "candidateKind": "experience",
+                "candidateKind": kind.value,
                 "content": content,
                 "contentSchemaVersion": schema,
                 "evidenceRefs": [{"sourceId": source_id, "sourceVersion": 1}],
@@ -152,6 +158,65 @@ class OwnerTruthFormalMemoryTests(unittest.TestCase):
         self.assertEqual(current.version_number, 2)
         self.assertEqual(current.content_hash, preview["resultHash"])
         self.assertEqual(current.content, preview["after"])
+
+    def test_owner_correction_scopes_denial_and_period_in_preview_and_confirmed_content(self):
+        for kind, field, old, text, expected in (
+            (MemoryKind.EXPERIENCE, "event", "我2016年毕业", "我不是 2016 年毕业的，我是 2017 年毕业的", "2017"),
+            (MemoryKind.EXPERIENCE, "event", "我2018年毕业", "2016 年入学、2020 年毕业", None),
+            (MemoryKind.EMOTION, "expression", "我很开心", "我并不开心，其实很难过", "难过"),
+            (MemoryKind.EMOTION, "expression", "我很开心", "我并不开心，父亲很难过", "未明确"),
+            (MemoryKind.KNOWLEDGE, "statement", "我爱喝茶", "我以前不喜欢喝咖啡，现在喜欢喝咖啡", "positive"),
+            (MemoryKind.KNOWLEDGE, "statement", "我爱喝水", "我以前喜欢喝茶，现在不喜欢喝茶", "negative"),
+            (MemoryKind.KNOWLEDGE, "statement", "我喜欢面条", "父亲喜欢，我不喜欢", "negative"),
+            (MemoryKind.KNOWLEDGE, "statement", "我喜欢米饭", "父亲不喜欢，我喜欢", "positive"),
+        ):
+            with self.subTest(text=text):
+                memory_id, _ = self._activate(old, place="家里", created_at="2026-08-18T10:00:00+00:00",
+                                              v5=True, kind=kind)
+
+                def current():
+                    return self.service.detail(context=self.context, memory_id=memory_id).current_version
+
+                original = current()
+                command = OwnerTruthFormalMemoryCorrectionCommand(
+                    command_id=f"correction-{memory_id}", expected_version=original.version_number,
+                    expected_content_hash=original.content_hash, expected_content_schema_version=original.content_schema_version,
+                    content_schema_version=OWNER_TRUTH_SCHEMA_VERSION_V5, corrected_content={field: text},
+                    second_confirmation=True,
+                )
+                preview = self.service.preview(context=self.context, memory_id=memory_id, command=command)
+                self.assertEqual(current().content_hash, original.content_hash)
+                confirmed = replace(command, expected_change_set_id=preview["expectedChangeSetId"],
+                                    expected_proposal_hash=preview["expectedProposalHash"],
+                                    expected_memory_revision=preview["expectedMemoryRevision"])
+                self.service.correct(context=self.context, memory_id=memory_id, command=confirmed)
+                version = current()
+                self.assertEqual(version.content_hash, preview["resultHash"])
+                self.assertEqual(version.content, preview["after"])
+                self.assertEqual(version.content[field], text)
+                if kind is MemoryKind.EXPERIENCE:
+                    self.assertEqual(version.content["time"]["start"], expected)
+                    self.assertEqual(version.content["qualifiers"]["validTime"], version.content["time"])
+                elif kind is MemoryKind.EMOTION:
+                    self.assertEqual(version.content["emotion"], expected)
+                    self.assertEqual(version.content["semantic"]["emotionEvidence"][0]["emotion"], expected)
+                else:
+                    self.assertEqual(version.content["qualifiers"]["polarity"], expected)
+                    if "现在" in text:
+                        self.assertEqual(version.content["qualifiers"]["currentApplicability"], "current")
+
+    def test_cursor_is_not_reusable_after_change_or_across_filters(self):
+        for i in range(2):
+            self._activate(f"查阅故事{i}", place="院子", created_at=f"2026-08-1{i}T10:00:00+00:00")
+        first = self.service.list(context=self.context, query=OwnerTruthFormalMemoryQuery(limit=1))
+        cursor = OwnerTruthFormalMemoryCursor.decode(first.next_cursor)
+        for query in (OwnerTruthFormalMemoryQuery(query="故事", cursor=cursor),
+                      OwnerTruthFormalMemoryQuery(kind="experience", cursor=cursor)):
+            with self.assertRaises(OwnerTruthFormalMemoryConflict):
+                self.service.list(context=self.context, query=query)
+        self._activate("新故事", place="院子", created_at="2026-08-18T10:00:00+00:00")
+        with self.assertRaises(OwnerTruthFormalMemoryConflict):
+            self.service.list(context=self.context, query=OwnerTruthFormalMemoryQuery(cursor=cursor))
 
     def test_list_supports_query_kind_facet_and_cursor(self) -> None:
         first_id, _ = self._activate(

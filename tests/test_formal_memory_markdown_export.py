@@ -115,7 +115,8 @@ class FormalMemoryMarkdownExportTests(unittest.TestCase):
         with patch(
             "app.services.formal_memory_markdown_export.collect_current_formal_memories",
             return_value=(memory,),
-        ):
+        ), patch("app.services.owner_truth_formal_memory.OwnerTruthFormalMemoryService.revision",
+                 side_effect=["v1", "v2", "v2", "v2"]) as read_revision:
             artifact, manifest, content_hash = build_formal_memory_markdown_artifact(
                 Store(),
                 context=type(
@@ -128,9 +129,15 @@ class FormalMemoryMarkdownExportTests(unittest.TestCase):
                 expires_at="2026-08-19T08:24:00+00:00",
             )
 
-        data, filename, downloaded_hash = formal_memory_markdown_download(
-            {"artifact": artifact}
-        )
+        self.assertEqual(read_revision.call_count, 4)
+        self.assertEqual(manifest["readRevision"], "v2")
+        job = {"artifact": artifact, "artifactHash": content_hash, "manifest": manifest}
+        data, filename, downloaded_hash = formal_memory_markdown_download(job)
+        from app.services.formal_memory_markdown_export import FormalMemoryMarkdownExportError
+        with self.assertRaises(FormalMemoryMarkdownExportError):
+            formal_memory_markdown_download(dict(job, manifest=dict(manifest, versions=[])))
+        with self.assertRaises(FormalMemoryMarkdownExportError):
+            formal_memory_markdown_download(dict(job, artifactHash="0" * 64))
         self.assertEqual(downloaded_hash, content_hash)
         self.assertEqual(sha256(data).hexdigest(), content_hash)
         self.assertEqual(manifest["mimeType"], FORMAL_MEMORY_MARKDOWN_MIME_TYPE)

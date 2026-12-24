@@ -228,6 +228,11 @@ class _ReviewStore:
     ) -> None:
         self.repository = repository or InMemoryOwnerTruthCandidateReviewRepository()
         self.formal_repository = InMemoryOwnerTruthFormalMemoryRepository(self.repository)
+        from app.services.owner_truth_projection_rights import InMemoryOwnerTruthProjectionRightsRepository
+        self.rights_repository = InMemoryOwnerTruthProjectionRightsRepository()
+
+    def owner_truth_projection_rights_repository(self):
+        return self.rights_repository
 
     @contextmanager
     def request_unit_of_work(self, **_kwargs):

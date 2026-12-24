@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from hashlib import sha256
 import json
+import time
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
@@ -27,6 +28,7 @@ from app.services.owner_truth_person_memory_profile import (
     PERSON_MEMORY_PROFILE_SCHEMA_VERSION,
     OwnerTruthPersonMemoryProfileError,
     OwnerTruthPersonMemoryProfileService,
+    _OwnerTruthPersonMemoryProfileCache,
 )
 
 
@@ -354,6 +356,8 @@ class OwnerTruthPersonMemoryProfileTests(unittest.TestCase):
         self.assertEqual(contract["state"], "stale")
         self.assertEqual(contract["derivationState"], "stale")
         self.assertEqual(contract["staleReason"], "derivationFailed")
+        self.assertIs(contract["contentCurrent"], True)
+        self.assertEqual(self.service.read(context=self.context).derivation_state, "ready")
         self.assertNotEqual(contract["profileVersion"], ready.profile_version)
         self.assertEqual(contract["memoryCount"], 2)
         self.assertIn("先记录事实", contract["lifeRecord"]["text"])
@@ -377,6 +381,58 @@ class OwnerTruthPersonMemoryProfileTests(unittest.TestCase):
         self.assertLess(len(first.supporting_memory_ids), len(chapter.supporting_memory_ids))
         self.assertLess(len(second.supporting_memory_ids), len(chapter.supporting_memory_ids))
         self.assertNotEqual(first.supporting_memory_ids, second.supporting_memory_ids)
+
+    def test_outdated_builder_cannot_overwrite_newer_profile(self):
+        from app.services.owner_truth_person_memory_profile import build_person_memory_model
+        self._activate(kind=MemoryKind.EXPERIENCE, content={"summary":"以前的故事。","facets":_facets()},
+                       created_at="2026-08-20T10:00:00+00:00")
+        newer = []
+        def delayed(*args, **kwargs):
+            if not newer:
+                newer.append(True)
+                self._activate(kind=MemoryKind.KNOWLEDGE, content={"claim":"修订后的故事。","facets":_facets()},
+                               created_at="2026-08-21T10:00:00+00:00")
+                newer.append(self.service.read(context=self.context))
+            return build_person_memory_model(*args, **kwargs)
+        with patch("app.services.owner_truth_person_memory_profile.build_person_memory_model", side_effect=delayed):
+            result = self.service.read(context=self.context)
+        self.assertEqual(result.profile_version, newer[-1].profile_version)
+        self.assertEqual(self.service.read(context=self.context).rebuild_mode, "unchanged")
+
+    def test_change_during_cache_publication_forces_a_current_read(self):
+        cache = self.service._cache
+        put = cache.put
+
+        def publish(**kwargs):
+            if kwargs["entry"].profile.memory_count == 0:
+                self._activate(kind=MemoryKind.EXPERIENCE,
+                               content={"summary": "刚刚核实的新经历。", "facets": _facets()},
+                               created_at="2026-08-21T10:00:00+00:00")
+            put(**kwargs)
+
+        with patch.object(cache, "put", side_effect=publish):
+            result = self.service.read(context=self.context)
+        self.assertEqual(result.memory_count, 1)
+        self.assertEqual(self.service.read(context=self.context).rebuild_mode, "unchanged")
+
+    def test_cache_obeys_capacity_bytes_and_idle_expiry(self):
+        other = OwnerTruthCommandContext(vault_id="other", owner_subject_id="other", actor_subject_id="other")
+        cache = self.service._cache = _OwnerTruthPersonMemoryProfileCache(capacity=1, ttl=0.2)
+        first = self.service.read(context=self.context)
+        self.service.read(context=other)
+        self.assertEqual(len(cache._entries), 1)
+        self.assertGreater(cache.evictions, 0)
+        rebuilt = self.service.read(context=self.context)
+        self.assertEqual(rebuilt.profile_version, first.profile_version)
+        self.assertEqual(rebuilt.rebuild_mode, "full")
+        deadline = time.monotonic() + 2
+        while cache.size and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(cache.size, 0)
+        self.assertFalse(cache._entries)
+        self.service._cache = _OwnerTruthPersonMemoryProfileCache(byte_limit=1)
+        self.assertEqual(self.service.read(context=self.context).profile_version, first.profile_version)
+        self.assertFalse(self.service._cache._entries)
 
     def test_empty_profile_exposes_an_empty_plain_text_life_record(self) -> None:
         contract = self.service.read(context=self.context).public_contract()

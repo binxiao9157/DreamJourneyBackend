@@ -240,7 +240,7 @@ class PartialVectorAnswerRouteTests(unittest.TestCase):
                              return_value=fixture.OwnerTruthMemorySearchHybridRanker(
                                  fixture._HybridProvider())),
                 patch.object(api.main_module.DeepSeekEchoAnswerProxy, "request_answer",
-                             return_value="测试回执。") as provider,
+                             return_value="".join(facts)) as provider,
             ):
                 response = api.client.post("/echo/answers", headers=headers, json=payload)
                 self.assertEqual(response.status_code, 200, response.text)
@@ -248,9 +248,15 @@ class PartialVectorAnswerRouteTests(unittest.TestCase):
                 self.assertEqual(repo.request_count, 1)
                 for text in facts:
                     self.assertIn(text, provider.call_args.kwargs["generation_context"])
-                citations = response.json()["answer"]["citations"]
-                self.assertEqual(len(citations), 8)
-                self.assertTrue(hashes.issubset({item["contentHash"] for item in citations}))
+                answer = response.json()["answer"]
+                self.assertEqual(answer["memoryGrounding"]["selectedCount"], 8)
+                self.assertEqual(answer["memoryGrounding"]["adoptedCount"], 2)
+                self.assertEqual(len(answer["citations"]), 2)
+                self.assertEqual(hashes, {item["contentHash"] for item in answer["citations"]})
+                provider.return_value = "测试回执。"
+                unrelated = api.client.post("/echo/answers", headers=headers, json=payload).json()["answer"]
+                self.assertEqual(unrelated["memoryGrounding"]["selectedCount"], 8)
+                self.assertEqual(unrelated["citations"], [])
 
 
 class AnswerEvidenceTests(unittest.TestCase):

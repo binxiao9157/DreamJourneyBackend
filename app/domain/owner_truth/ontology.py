@@ -13,6 +13,7 @@ import re
 from typing import Any, Mapping, Optional
 
 from .contracts import MemoryKind, OwnerTruthContractError
+from .fact_scope import preference_change, year_replacement
 
 
 OWNER_TRUTH_SCHEMA_VERSION = "owner-truth-v1"
@@ -663,6 +664,21 @@ _PREFERENCE_AFFIRMATION = re.compile(r"(?:最喜欢|最爱|喜欢|热爱|爱好|
 _PREFERENCE_SUPERLATIVE = re.compile(r"(?:最喜欢|最爱|最钟爱)")
 
 
+def _owner_preference_clause(statement: str) -> str:
+    change = preference_change(statement)
+    if change:
+        return change[1]
+    clauses = [s.strip() for s in re.split("[，,。；;！？]", statement)
+               if _PREFERENCE_NEGATION.search(s) or _PREFERENCE_AFFIRMATION.search(s)]
+    if len(clauses) < 2:
+        return statement
+    own = [s for s in clauses if re.match(r"我[不最]?喜欢", s)]
+    if len(own) == 1 and all(s in own or re.match(r"(?:父亲|母亲|爸爸|妈妈|他|她)[不最]?喜欢", s)
+                             for s in clauses):
+        return own[0]
+    return ""
+
+
 def _statement_preference_qualifiers(
     *,
     fact_type: str,
@@ -681,6 +697,10 @@ def _statement_preference_qualifiers(
     """
 
     if fact_type != "preference":
+        return supplied_polarity, supplied_strength, supplied_superlative
+    # Compound assertions are scoped on owner edit. Re-reading a previously
+    # confirmed V5 envelope must not reinterpret it or invalidate its hash.
+    if _owner_preference_clause(statement) != statement:
         return supplied_polarity, supplied_strength, supplied_superlative
     if _PREFERENCE_NEGATION.search(statement):
         return "negative", supplied_strength, False
@@ -829,10 +849,13 @@ _OWNER_CORRECTION_EMOTIONS = (
 def _owner_correction_time(statement: str) -> dict[str, Any]:
     """Extract only an explicit year from an Owner replacement assertion."""
 
-    match = _OWNER_CORRECTION_YEAR.search(statement)
-    if match is None:
+    replacement = year_replacement(statement)
+    if replacement:
+        statement = replacement["affirmed"]
+    matches = _OWNER_CORRECTION_YEAR.findall(statement)
+    if len(matches) != 1 or re.search(r"不是|并非|没(?:有)?|未曾|记错|如果|假如", statement):
         return {"start": None, "end": None, "precision": "unknown", "expression": None}
-    year = match.group("year")
+    year = matches[0]
     return {
         "start": year,
         "end": year,
@@ -850,9 +873,15 @@ def _owner_correction_fact_type(*, kind: MemoryKind, statement: str) -> str:
 
 
 def _owner_correction_emotion_label(statement: str) -> str:
-    for value in _OWNER_CORRECTION_EMOTIONS:
-        if value in statement:
-            return value
+    affirmed = set()
+    for clause in re.split("[，,。；;！？]", statement):
+        match = re.fullmatch(r"(?:其实|而是|当时|现在)?我?(?:感到|觉得|心里|真的|其实|是)?"
+                             r"(?:很|十分|有点|非常|特别)?(" + "|".join(_OWNER_CORRECTION_EMOTIONS) + r")了?",
+                             clause.strip())
+        if match:
+            affirmed.add(match[1])
+    if len(affirmed) == 1:
+        return affirmed.pop()
     # V3/V5 require a nonblank label. This is a structural unknown rather than
     # a claimed emotion; the owner text remains the authoritative expression.
     return "未明确"
@@ -949,6 +978,17 @@ def reextract_owner_corrected_memory_payload(
             "scenario": None,
         },
     }
+    if fact_type == "preference":
+        scoped = _owner_preference_clause(primary)
+        if scoped != primary:
+            polarity, strength, strongest = _statement_preference_qualifiers(
+                fact_type=fact_type, statement=scoped, supplied_polarity="unknown",
+                supplied_strength=None, supplied_superlative=False,
+            )
+            rebuilt["qualifiers"].update(polarity=polarity, strengthExpression=strength,
+                                         superlativeAsserted=strongest)
+            if preference_change(primary):
+                rebuilt["qualifiers"]["currentApplicability"] = "current"
     if kind is MemoryKind.EXPERIENCE:
         rebuilt.update(
             {

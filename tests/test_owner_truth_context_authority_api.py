@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from hashlib import sha256
 import json
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
+import httpx
 from fastapi.testclient import TestClient
 
 import app.main as main_module
@@ -398,6 +400,168 @@ class OwnerTruthContextAuthorityAPITests(unittest.TestCase):
         self.assertEqual(answer["citations"], [])
         self.assertEqual(answer["memoryGrounding"]["outcome"], "notApplicable")
         self.assertEqual(answer["memoryGrounding"]["handoff"], "none")
+
+    def test_school_and_tuition_use_only_verified_fields_and_receipts(self):
+        owner, headers = self._login("13800139751")
+        self._seed_confirmed_school_memory(owner)
+        self._enable_authenticated_owner_v4(owner)
+        for query, response, outcome, count in (
+            ("我的大学毕业学校是哪里？", "2018 年从 B 大学毕业。", "grounded", 1),
+            ("我的大学毕业学校是哪里？", TimeoutError(), "grounded", 1),
+            ("我的大学学费是多少？", TimeoutError(), "gap", 0),
+            ("我的大学学费是多少？", "你读大学时学费为五千元。", "gap", 0),
+            ("我的大学毕业学校和学费是多少？", "B 大学，学费为五千元。", "grounded", 1),
+            ("我的大学毕业学校是哪里？", "<MEMORY_GAP>", "gap", 0),
+        ):
+            with self.subTest(query=query, response=response), patch.object(
+                main_module.DeepSeekEchoAnswerProxy, "request_answer", return_value=response,
+                side_effect=response if isinstance(response, Exception) else None,
+            ):
+                payload = dict(self._payload(owner), query=query, productSessionId=str(uuid4()))
+                result = client.post("/echo/answers", headers=headers, json=payload)
+                self.assertEqual(result.status_code, 200, result.text)
+                answer = result.json()["answer"]
+                self.assertEqual(answer["memoryGrounding"]["outcome"], outcome)
+                self.assertEqual(answer["memoryGrounding"]["selectedCount"], 1)
+                self.assertEqual(answer["memoryGrounding"]["adoptedCount"], count)
+                self.assertEqual(len(answer["citations"]), count)
+                records = main_module.store.owner_truth_answer_citation_repository().snapshot()["records"]
+                audit = next(x for x in records if x["answerId"] == answer["answerId"])
+                self.assertEqual(len(audit["citations"]), count)
+                self.assertNotRegex(answer["text"], "2018|B 大学|五千|sha256|referenceContext")
+                if count:
+                    self.assertIn("A 大学", answer["text"])
+                if "学费" in query:
+                    self.assertIn("学费", answer["text"])
+                    if count:
+                        self.assertEqual(answer["memoryGrounding"]["reason"], "partial")
+
+    def test_personal_answer_checks_name_and_relationship_before_citing(self):
+        owner, headers = self._login("13800139743")
+        for fact in ("我的同事小李从甲大学毕业。", "我的朋友小李从乙大学毕业。"):
+            self._seed_confirmed_memory(owner, statement=fact)
+        self._enable_authenticated_owner_v4(owner)
+        for subject, school in (("同事小李", "甲大学"), ("朋友小李", "乙大学"), ("同事小周", None)):
+            query = f"我的{subject}的毕业学校是哪里？"
+            for failure in (None, TimeoutError()):
+                with self.subTest(subject=subject, timeout=bool(failure)), patch.object(
+                    main_module.DeepSeekEchoAnswerProxy, "request_answer",
+                    return_value="你的朋友小李从乙大学毕业。", side_effect=failure,
+                ):
+                    payload = dict(self._payload(owner), query=query, productSessionId=str(uuid4()))
+                    result = client.post("/echo/answers", headers=headers, json=payload)
+                    self.assertEqual(result.status_code, 200, result.text)
+                    answer = result.json()["answer"]
+                    self.assertEqual(len(answer["citations"]), int(bool(school)))
+                    if school:
+                        self.assertIn(subject, answer["text"])
+                        self.assertIn(school, answer["text"])
+                    else:
+                        self.assertEqual(answer["memoryGrounding"]["outcome"], "gap")
+                        self.assertNotIn("小李", answer["text"])
+
+    def test_plain_and_structured_provider_inventions_never_enter_owner_history(self):
+        owner, headers = self._login("13800139742")
+        self._seed_confirmed_school_memory(owner)
+        self._enable_authenticated_owner_v4(owner)
+        settings = replace(main_module.settings, deepseek_api_key="test", deepseek_base_url="https://example.invalid")
+        context = OwnerTruthCommandContext(vault_id=owner, owner_subject_id=owner, actor_subject_id=owner)
+        for query, structured in (("我的大学毕业学校是哪里？", True), ("聊聊毕业这件事吧。", False)):
+            session = str(uuid4())
+            wrong = "你于 2018 年从 B 大学计算机专业毕业。"
+            wire = json.dumps({"answer": wrong}) if structured else wrong
+            reply = httpx.Response(200, request=httpx.Request("POST", "https://example.invalid"),
+                                   json={"choices": [{"finish_reason": "stop", "message": {"content": wire}}]})
+            with self.subTest(query=query), patch.object(main_module, "settings", settings), \
+                    patch("app.services.deepseek.httpx.Client") as model:
+                post = model.return_value.__enter__.return_value.post
+                post.return_value = reply
+                payload = dict(self._payload(owner), query=query, productSessionId=session)
+                response = client.post("/echo/answers", headers=headers, json=payload)
+                self.assertEqual(response.status_code, 200, response.text)
+                post.assert_called_once()
+                self.assertEqual("response_format" in post.call_args.kwargs["json"], structured)
+                answer = response.json()["answer"]
+                self.assertNotRegex(answer["text"], "2018|B 大学")
+                self.assertIn("2016", answer["text"])
+                self.assertEqual(len(answer["citations"]), 1)
+                history = OwnerTruthEchoConversationContextService(main_module.store).read_recent(
+                    context=context, product_session_id=session)
+                self.assertEqual(history.turns[-1].text, answer["text"])
+
+    def test_missing_budget_does_not_start_an_interview_or_call_the_model(self):
+        owner, headers = self._login("13800139740")
+        self._seed_confirmed_school_memory(owner)
+        self._enable_authenticated_owner_v4(owner)
+        payload = dict(self._payload(owner), query="我的大学毕业学校是哪里？")
+        with patch("app.services.owner_truth_context_materialization.OWNER_TRUTH_CONTEXT_MATERIALIZATION_MAX_CHARS", 12), \
+                patch.object(main_module.DeepSeekEchoAnswerProxy, "request_answer") as provider:
+            response = client.post("/echo/answers", headers=headers, json=payload)
+        self.assertEqual(response.status_code, 200, response.text)
+        answer = response.json()["answer"]
+        self.assertEqual(answer["memoryGrounding"]["reason"], "evidenceOverBudget")
+        self.assertEqual(answer["memoryGrounding"]["handoff"], "none")
+        self.assertFalse(answer["citations"])
+        provider.assert_not_called()
+
+    def test_visible_current_conflict_requests_review_without_selecting_a_side(self):
+        owner, headers = self._login("13800139741")
+        for statement in ("我现在喜欢吃东坡肉。", "我现在不喜欢吃东坡肉。"):
+            self._seed_confirmed_memory(owner, statement=statement)
+        self._enable_authenticated_owner_v4(owner)
+        for query, conflict in (("我现在喜欢吃什么？", True), ("我现在喜欢喝咖啡吗？", False)):
+            with self.subTest(query=query), patch.object(main_module.DeepSeekEchoAnswerProxy, "request_answer") as provider:
+                payload = dict(self._payload(owner), query=query, productSessionId=str(uuid4()))
+                response = client.post("/echo/answers", headers=headers, json=payload)
+                self.assertEqual(response.status_code, 200, response.text)
+                answer = response.json()["answer"]
+                self.assertEqual(answer["memoryGrounding"].get("reason") == "ownerReviewRequired", conflict)
+                self.assertFalse(answer["citations"])
+                self.assertNotIn("东坡肉", answer["text"])
+                provider.assert_not_called()
+
+    def test_new_echo_session_uses_only_current_drink_correction_after_review_and_reindex(self):
+        from app.services.owner_truth_formal_memory import (
+            OwnerTruthFormalMemoryCorrectionCommand, OwnerTruthFormalMemoryQuery, OwnerTruthFormalMemoryService,
+        )
+        owner, headers = self._login("13800139736")
+        self._seed_confirmed_school_memory(owner)
+        self._enable_authenticated_owner_v4(owner)
+        context = OwnerTruthCommandContext(vault_id=owner, owner_subject_id=owner, actor_subject_id=owner)
+        service = OwnerTruthFormalMemoryService(main_module.store)
+        memory_id = service.list(context=context, query=OwnerTruthFormalMemoryQuery()).items[0].memory_id
+        old = service.detail(context=context, memory_id=memory_id).current_version
+        command = OwnerTruthFormalMemoryCorrectionCommand(
+            command_id=f"edit-{uuid4()}", expected_version=old.version_number,
+            expected_content_hash=old.content_hash, expected_content_schema_version=old.content_schema_version,
+            content_schema_version=OWNER_TRUTH_SCHEMA_VERSION_V5,
+            corrected_content={"statement": "我以前不喜欢喝咖啡，现在喜欢喝咖啡"}, second_confirmation=True,
+        )
+        preview = service.preview(context=context, memory_id=memory_id, command=command)
+
+        def ask(query):
+            payload = dict(self._payload(owner), query=query, productSessionId=str(uuid4()))
+            with patch.object(main_module.DeepSeekEchoAnswerProxy, "request_answer", return_value="你现在不喜欢咖啡。"):
+                result = client.post("/echo/answers", headers=headers, json=payload)
+            self.assertEqual(result.status_code, 200, result.text)
+            return result.json()["answer"]
+
+        self.assertFalse(ask("我现在喜欢喝什么？")["citations"])
+        confirmed = replace(command, expected_change_set_id=preview["expectedChangeSetId"],
+                            expected_proposal_hash=preview["expectedProposalHash"],
+                            expected_memory_revision=preview["expectedMemoryRevision"])
+        service.correct(context=context, memory_id=memory_id, command=confirmed)
+        # Seeding a distractor rebuilds both the formal and the search document projections.
+        self._seed_confirmed_memory(owner, statement="我现在喜欢唱歌。")
+        current = ask("我现在喜欢喝什么？")
+        self.assertIn("现在喜欢喝咖啡", current["text"])
+        self.assertNotIn("不喜欢", current["text"])
+        self.assertEqual(len(current["citations"]), 1)
+        change = ask("我的口味有什么变化？")
+        self.assertIn("以前不喜欢喝咖啡", change["text"])
+        self.assertIn("现在喜欢喝咖啡", change["text"])
+        self.assertNotIn("唱歌", change["text"])
+        self.assertEqual(change["citations"], current["citations"])
 
     def test_personal_echo_uses_the_corrected_year_for_generation_and_provider_timeout(self):
         owner, headers = self._login("13800139751")

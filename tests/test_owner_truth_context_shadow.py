@@ -596,6 +596,36 @@ class OwnerTruthContextShadowTests(unittest.TestCase):
         self.assertNotIn(restricted.content["label"], str(summary))
         self.assertNotIn("'text':", str(summary))
 
+    def test_conflicts_are_reported_to_owner_without_feeding_either_fact_to_generation(self):
+        for index, fact in enumerate(("我现在喜欢吃东坡肉。", "我现在不喜欢吃东坡肉。")):
+            self._activate(self._candidate(kind=MemoryKind.KNOWLEDGE, content={"claim":fact}),
+                           command_id=f"conflict-{index}")
+        self.projection_service.rebuild(context=self.context)
+        self.store.search_projection_repository.rebuild(context=self.context)
+        for query, expected in (("我现在喜欢吃什么？", True), ("我以前喜欢吃什么？", False),
+                                ("我现在喜欢喝咖啡吗？", False), ("我从哪所大学毕业？", False)):
+            with self.subTest(query=query):
+                result = OwnerTruthContextMaterializationService(self.store, enabled=True).build(
+                    context=self.context, payload={"intent":"echo_chat", "query":query,
+                                                   "selectionMode":"deterministicTextFallback"})
+                self.assertEqual(result["needsOwnerReview"], expected)
+                self.assertNotIn("东坡肉", result["generationContext"]["text"])
+                self.assertFalse(result["typedCitations"])
+
+    def test_inferred_conflict_peer_cannot_trigger_a_review_hint(self):
+        for index, fact in enumerate(("我现在喜欢吃东坡肉。", "我现在不喜欢吃东坡肉。")):
+            self._activate(self._candidate(kind=MemoryKind.KNOWLEDGE, content={"claim": fact},
+                                           epistemic_status=EpistemicStatus.INFERRED if index else EpistemicStatus.RECALLED),
+                           command_id=f"hidden-conflict-{index}")
+        self.projection_service.rebuild(context=self.context)
+        self.store.search_projection_repository.rebuild(context=self.context)
+        result = OwnerTruthContextMaterializationService(self.store, enabled=True).build(
+            context=self.context, payload={"intent": "echo_chat", "query": "我现在喜欢吃什么？",
+                                           "selectionMode": "deterministicTextFallback"})
+        self.assertFalse(result["needsOwnerReview"])
+        self.assertNotIn("东坡肉", result["generationContext"]["text"])
+        self.assertFalse(result["typedCitations"])
+
     def test_materialization_renders_one_semantic_memory_with_all_atomic_citations(self) -> None:
         first = self._candidate(
             kind=MemoryKind.EXPERIENCE,

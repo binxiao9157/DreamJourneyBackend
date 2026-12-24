@@ -18,6 +18,14 @@ from app.domain.owner_truth.source_commands import OwnerTruthCommandContext
 from app.services.owner_truth_context_materialization import OwnerTruthContextMaterializationService
 from app.services.owner_truth_memory_projection import OwnerTruthMemoryProjectionService, PostgresOwnerTruthMemoryProjectionRepository
 from app.services.postgres_store import PostgresStore
+from app.services.owner_truth_formal_memory import (
+    OwnerTruthFormalMemoryConflict, OwnerTruthFormalMemoryCursor,
+    OwnerTruthFormalMemoryQuery, OwnerTruthFormalMemoryService,
+)
+from app.services.owner_truth_person_memory_profile import OwnerTruthPersonMemoryProfileService
+from app.services.formal_memory_markdown_export import (
+    build_formal_memory_markdown_artifact, collect_current_formal_memories, formal_export_current,
+)
 
 
 DSN = os.environ.get("DJ_ECHO_HOTFIX_TEST_DSN", "")
@@ -122,6 +130,134 @@ class EchoContextReadPostgresTests(unittest.TestCase):
         for context in (replace(self.context, actor_subject_id="foreign"), replace(self.context, vault_id="foreign")):
             with self.subTest(context=context), self.assertRaises(OwnerTruthMemoryProjectionAccessDenied):
                 self.service.read_for_context(context=context)
+
+    def test_answer_receipt_keeps_selection_without_adopting_a_gap(self):
+        from app.services.owner_truth_answer_citation import (
+            OwnerTruthAnswerCitationCommand, OwnerTruthAnswerCitationService,
+        )
+        material = OwnerTruthContextMaterializationService(self.store, enabled=True).build(
+            context=self.context, payload={"query":"读书回忆", "selectionMode":"deterministicTextFallback"})
+        self.assertEqual(len(material["selectedContext"]), 1)
+        for adopted in (0, 1):
+            chosen = dict(material, selectedContext=material["selectedContext"][:adopted],
+                          groundingCounts={"selectedCount":1, "adoptedCount":adopted, "returnedCount":adopted})
+            command = OwnerTruthAnswerCitationCommand(command_id=f"receipt-{adopted}", answer_text="模拟回答")
+            service = OwnerTruthAnswerCitationService(self.store, enabled=True)
+            receipt = service.record_context_build(context=self.context, command=command, context_build=chosen)
+            replay = service.record_context_build(context=self.context, command=command, context_build=chosen)
+            self.assertEqual(receipt.answer_id, replay.answer_id)
+            with self.uow():
+                found = self.store.owner_truth_answer_citation_repository().find_answer(
+                    context=self.context, answer_id=receipt.answer_id)
+                self.assertEqual(found["selectedCount"], 1)
+                self.assertEqual(len(found["citations"]), adopted)
+
+    def test_revocation_survives_download_rejection_transaction(self):
+        from fastapi.testclient import TestClient
+        import app.main as api
+        from app.services.data_export_jobs import create_data_export_job_record
+        from app.services.formal_memory_markdown_export import materialize_formal_memory_markdown_export_job
+
+        owner = self.context.owner_subject_id
+        self.writer.execute("""INSERT INTO registration_records(kind,id,payload)
+                               VALUES ('seats',%s,'{"status":"occupied","source":"synthetic"}')""", (owner,))
+        self.writer.execute("INSERT INTO users (id, phone, nickname, payload) VALUES (%s,%s,%s,'{}')",
+                            (owner, owner, "synthetic"))
+        job = create_data_export_job_record(owner_user_id=owner, request_key="revocation",
+                                            export_type="formalMemoryMarkdown", scope_id=self.context.vault_id)
+        self.store.create_data_export_job(job)
+        materialize_formal_memory_markdown_export_job(self.store, context=self.context, job_id=job["id"])
+        path = f"/v2/vaults/{self.context.vault_id}/memory-exports/jobs/{job['id']}"
+        with patch.object(api, "store", self.store), patch.object(
+            api, "_formal_memory_markdown_export_context", return_value=self.context
+        ), patch.object(api, "_active_data_export_user_or_raise"):
+            client = TestClient(api.app)
+            credential = client.post(path + "/download-credential", json={})
+            self.assertEqual(credential.status_code, 200, credential.text)
+            with self.uow():
+                self.store.owner_truth_projection_rights_repository().record(
+                    context=self.context, command=OwnerTruthProjectionRightsRevisionCommand(
+                        command_id="revoke", authority_epoch=0, expected_revision=0,
+                        state=ProjectionRightsState.REVOKED, event_hash="a" * 64))
+            result = client.get(path + "/download", headers={
+                "X-DreamJourney-Export-Token": credential.json()["downloadToken"]})
+            self.assertEqual(result.status_code, 409)
+        row = self.writer.execute(
+            """SELECT j.status, c.status, j.artifact_payload IS NULL
+               FROM data_export_jobs j JOIN data_export_download_credentials c ON j.id=c.job_id
+               WHERE j.id=%s""", (job["id"],)).fetchone()
+        self.assertEqual(row, ("expired", "revoked", True))
+
+    def test_formal_pages_correction_export_and_revocation(self):
+        fixture = runpy.run_path(str(Path(__file__).resolve().parents[1] /
+                                     "scripts/backend-owner-truth-formal-memory-postgres-smoke.py"))
+        review = fixture["OwnerTruthCandidateReviewService"](self.store)
+        service = OwnerTruthFormalMemoryService(self.store)
+        profile = OwnerTruthPersonMemoryProfileService(self.store)
+        context = self.context
+        version = fixture["OWNER_TRUTH_SCHEMA_VERSION_V2"]
+        initial = len(collect_current_formal_memories(self.store, context=context))
+        for n in range(initial + 1, 102):
+            candidate = fixture["seed_pending_candidate"](
+                DSN, vault_id=context.vault_id, owner_subject_id=context.owner_subject_id,
+                content=fixture["memory_content"](f"院子里的回忆第{n}段", place="老院子"), create_vault=False)
+            review.decide_and_activate(context=context, command=fixture["OwnerTruthCandidateReviewCommand"](
+                command_id=f"activate-{n}", candidate_id=candidate, expected_candidate_version=1,
+                action=fixture["CandidateReviewAction"].ACCEPT, corrected_value=None,
+                corrected_value_schema_version=version, reason_code="ownerReviewed"))
+            if n not in (21, 101):
+                continue
+            with self.subTest(count=n):
+                page = service.list(context=context, query=OwnerTruthFormalMemoryQuery(limit=n-1))
+                cursor = OwnerTruthFormalMemoryCursor.decode(page.next_cursor)
+                tail = OwnerTruthFormalMemoryQuery(cursor=cursor, limit=n-1)
+                old = service.list(context=context, query=tail).items[0]
+                self.assertEqual(profile.read(context=context).memory_count, n)
+                command = fixture["OwnerTruthFormalMemoryCorrectionCommand"](
+                    command_id=f"update-{n}", expected_version=old.current_version.version_number,
+                    expected_content_hash=old.current_version.content_hash,
+                    expected_content_schema_version=old.current_version.content_schema_version,
+                    content_schema_version=version, second_confirmation=True,
+                    corrected_content=fixture["memory_content"](f"第{n}次核实的故事", place="老院子"))
+                preview = service.preview(context=context, memory_id=old.memory_id, command=command)
+                service.correct(context=context, memory_id=old.memory_id, command=replace(
+                    command, expected_change_set_id=preview["expectedChangeSetId"],
+                    expected_proposal_hash=preview["expectedProposalHash"],
+                    expected_memory_revision=preview["expectedMemoryRevision"]))
+                with self.assertRaises(OwnerTruthFormalMemoryConflict):
+                    service.list(context=context, query=tail)
+                rows = collect_current_formal_memories(self.store, context=context)
+                self.assertEqual(len(rows), n)
+                ids = {row.memory_id: row.current_version.version_id for row in rows}
+                self.assertNotEqual(ids[old.memory_id], old.current_version.version_id)
+                current = profile.read(context=context)
+                self.assertEqual(current.memory_count, n)
+                self.assertEqual({mid: vid for chapter in current.life_story.chapters for mid, vid in
+                                  zip(chapter.supporting_memory_ids, chapter.supporting_memory_version_ids)}, ids)
+        artifact, manifest, _ = build_formal_memory_markdown_artifact(
+            self.store, context=context, job_id="synthetic", generated_at="2026-08-20T10:00:00Z",
+            expires_at="2026-08-21T10:00:00Z")
+        self.assertEqual({v["memoryId"]: v["versionId"] for v in manifest["versions"]}, ids)
+        for row in rows:
+            self.assertIn(row.current_version.content["summary"], artifact["markdown"])
+        self.assertTrue(formal_export_current(self.store, context, manifest))
+        page = service.list(context=context, query=OwnerTruthFormalMemoryQuery(limit=100))
+        self.writer.execute("UPDATE owner_truth.sources SET state='redacted' WHERE id=%s AND vault_id=%s",
+                            (rows[-1].current_version.evidence_refs[0]["sourceId"], context.vault_id))
+        self.assertFalse(formal_export_current(self.store, context, manifest))
+        with self.assertRaises(OwnerTruthFormalMemoryConflict):
+            service.list(context=context, query=OwnerTruthFormalMemoryQuery(
+                cursor=OwnerTruthFormalMemoryCursor.decode(page.next_cursor)))
+        self.assertEqual(profile.read(context=context).memory_count, 100)
+        _, manifest, _ = build_formal_memory_markdown_artifact(
+            self.store, context=context, job_id="synthetic", generated_at="2026-08-20T10:00:00Z",
+            expires_at="2026-08-21T10:00:00Z")
+        with self.uow():
+            self.store.owner_truth_projection_rights_repository().record(
+                context=context, command=OwnerTruthProjectionRightsRevisionCommand(
+                    command_id="revoke", authority_epoch=0, expected_revision=0,
+                    state=ProjectionRightsState.REVOKED, event_hash="b" * 64))
+        self.assertFalse(formal_export_current(self.store, context, manifest))
 
     def test_revoked_rights_never_return_compact_entries(self):
         with self.uow():

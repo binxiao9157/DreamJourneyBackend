@@ -1,0 +1,8 @@
+{
+  "version":"0133","name":"owner_truth_echo_selection_count","phase":"expand","compatibility":"additive",
+  "summary":"Distinguish retrieved items from citations used by personal Echo.",
+  "operations":["add nullable selected_count to owner_truth.answers"],
+  "rollback":"Revert the API first; leave the optional column in place.",
+  "production":{"requiresExplicitApproval":true,"requiresDryRun":true,"requiresBackup":true,
+    "requiresPostgresIntegrationEvidence":true,"rewritesUserFacts":false,"invalidatesDerivedProjections":false}
+}

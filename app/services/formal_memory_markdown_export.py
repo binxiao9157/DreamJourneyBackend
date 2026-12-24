@@ -15,6 +15,8 @@ from app.services.data_export_jobs import (
 )
 from app.services.owner_truth_formal_memory import (
     OwnerTruthFormalMemory,
+    OwnerTruthFormalMemoryAccessDenied,
+    OwnerTruthFormalMemoryConflict,
     OwnerTruthFormalMemoryQuery,
     OwnerTruthFormalMemoryService,
 )
@@ -73,6 +75,8 @@ def collect_current_formal_memories(
         from app.services.owner_truth_formal_memory import OwnerTruthFormalMemoryCursor
 
         cursor = OwnerTruthFormalMemoryCursor.decode(page.next_cursor)
+    if len({m.memory_id for m in collected}) != len(collected):
+        raise OwnerTruthFormalMemoryConflict("duplicate formal memory in export")
     return tuple(collected)
 
 
@@ -142,8 +146,18 @@ def build_formal_memory_markdown_artifact(
     generated_at: str,
     expires_at: str,
 ) -> tuple[dict[str, Any], dict[str, Any], str]:
-    memories = collect_current_formal_memories(store, context=context)
-    markdown = render_formal_memory_markdown(memories, generated_at=generated_at)
+    service = OwnerTruthFormalMemoryService(store)
+    for attempt in range(2):
+        try:
+            revision = service.revision(context=context, derived=True)
+            memories = collect_current_formal_memories(store, context=context)
+            markdown = render_formal_memory_markdown(memories, generated_at=generated_at)
+            if service.revision(context=context, derived=True) != revision:
+                raise OwnerTruthFormalMemoryConflict("formal memory changed during export")
+            break
+        except OwnerTruthFormalMemoryConflict:
+            if attempt:
+                raise
     data = markdown.encode("utf-8")
     content_hash = sha256(data).hexdigest()
     filename = _filename(generated_at)
@@ -160,6 +174,9 @@ def build_formal_memory_markdown_artifact(
         "contentHash": content_hash,
         "byteCount": len(data),
         "memoryCount": len(memories),
+        "readRevision": revision,
+        "versions": [{"memoryId": m.memory_id, "versionId": m.current_version.version_id,
+                      "contentHash": m.current_version.content_hash} for m in memories],
     }
     artifact = {
         "schemaVersion": FORMAL_MEMORY_MARKDOWN_EXPORT_SCHEMA_VERSION,
@@ -171,6 +188,16 @@ def build_formal_memory_markdown_artifact(
         "markdown": markdown,
     }
     return artifact, manifest, content_hash
+
+
+def formal_export_current(store, context, manifest):
+    if not isinstance(manifest, Mapping) or not manifest.get("readRevision"):
+        return False
+    try:
+        return OwnerTruthFormalMemoryService(store).revision(
+            context=context, derived=True) == manifest["readRevision"]
+    except OwnerTruthFormalMemoryAccessDenied:
+        return False
 
 
 def materialize_formal_memory_markdown_export_job(
@@ -200,6 +227,8 @@ def materialize_formal_memory_markdown_export_job(
             generated_at=timestamp,
             expires_at=str(job["expiresAt"]),
         )
+        if not formal_export_current(store, context, manifest):
+            raise OwnerTruthFormalMemoryConflict("formal memory changed before completion")
         result = store.complete_data_export_job(
             job_id,
             owner_user_id=context.owner_subject_id,
@@ -230,7 +259,10 @@ def formal_memory_markdown_download(job: Mapping[str, Any]) -> tuple[bytes, str,
     if not isinstance(markdown, str) or not isinstance(filename, str) or not isinstance(content_hash, str):
         raise FormalMemoryMarkdownExportError("formal memory export artifact is malformed")
     data = markdown.encode("utf-8")
-    if sha256(data).hexdigest() != content_hash:
+    manifest = job.get("manifest") or {}
+    if (sha256(data).hexdigest() != content_hash or content_hash != job.get("artifactHash")
+            or content_hash != manifest.get("contentHash")
+            or len(manifest.get("versions", [])) != manifest.get("memoryCount")):
         raise FormalMemoryMarkdownExportError("formal memory export hash is invalid")
     return data, filename, content_hash
 

@@ -138,6 +138,9 @@ def ordering(record):
         return (0, expression[:4], record['narrative'])
     if time.get('precision') in {'year', 'month', 'day', 'exact'} and isinstance(start, str) and re.match(r'^\d{4}', start):
         return (0, start, record['narrative'])
+    years = re.findall(r'(?<!\d)([12]\d{3})年', record['narrative'])
+    if not start and not expression and len(years) == 1:
+        return (0, years[0], record['narrative'])
     # Text order is a neutral deterministic presentation, not a claimed timeline.
     return (1, '', record['narrative'])
 
@@ -201,8 +204,9 @@ def build_biography(records, source_fingerprint, previous=None, *, model_config=
         section = sections.setdefault(group['section'], {'sectionId': group['section'], 'title': group['sectionTitle'], 'blocks': [], 'evidence': []})
         for index, part in enumerate(parts):
             block = make_block(topic, group, part, index, len(parts))
-            if old.get(block['topicId'], {}).get('sourceRevision') == block['sourceRevision']:
-                block = deepcopy(old[block['topicId']])
+            prior = old.get(block['topicId'])
+            if prior == block:
+                block = deepcopy(prior)
             section['blocks'].append(block)
             section['evidence'].extend(deepcopy(block['evidence']))
     for section in sections.values():
@@ -230,7 +234,8 @@ def apply_composition(block, response):
     if not isinstance(ids, list) or any(not isinstance(x, str) for x in ids) or len(ids) != len(expected) or set(ids) != set(expected):
         raise ValueError('composition does not cover exact sentence identities')
     # Proven chronology cannot be reversed by a stylistic ordering suggestion.
-    dated = [s['sentenceId'] for s in block['sentences'] if s['time'].get('start') and s['time'].get('precision') in {'year','month','day','exact'}]
+    dated = [s['sentenceId'] for s in block['sentences']
+             if ordering({'eventTime': s['time'], 'narrative': s['text']})[0] == 0]
     if [x for x in ids if x in dated] != dated:
         raise ValueError('composition reverses supported chronology')
     result = deepcopy(block)
@@ -244,6 +249,41 @@ def _protected_terms(text):
     terms = set(re.findall(r'\d+(?:\.\d+)?', text))
     terms.update(re.findall(r'(?:每周[一二三四五六日天]|每天|每月|每年|最近[一二三四五六七八九十两\d]+年|近[一二三四五六七八九十两\d]+年|上午|下午|晚上)', text))
     return terms
+
+
+_BOUND_CLAIM = re.compile(
+    r'\d{4}年|[〇零一二三四五六七八九]{4}年|不|没|未|并非|从无|父亲|母亲|爸爸|妈妈|同事|朋友|室友|'
+    r'毕业|入学|出生|任教|结婚|搬家|任职|工作|报到|考上|见过'
+)
+_INFERENCE = re.compile(r'因此|所以|导致|使得|从此|由此|反复|总是|经常|最重要|亲密|挚友|好友|从未')
+
+
+def _claim_text(text):
+    return re.sub(r'[\s，,。.!！？?；;：:、“”「」‘’]|原记录中提到', '', text)
+
+
+def _check_bound_claims(inputs, output):
+    # A shared citation list is not permission to move a date, person or
+    # negation to a different event. Prefer the original when uncertain.
+    for sentence in output:
+        basis = ''.join(inputs[x]['text'] for x in sentence['sourceSentenceIds'])
+        text = sentence['text']
+        if (Counter(_INFERENCE.findall(text)) - Counter(_INFERENCE.findall(basis))
+                or Counter(_BOUND_CLAIM.findall(text)) - Counter(_BOUND_CLAIM.findall(basis))):
+            raise ValueError('polish changed a bound claim')
+    for key, source in inputs.items():
+        original = source['text']
+        if not (_BOUND_CLAIM.search(original)
+                or re.match(r'^(?:小|老)[\u3400-\u9fff]', original)
+                or re.match(r'^(?!我)[\u3400-\u9fff]{2,4}(?:喜欢|去了|说|在|去过|曾经|喝|吃)', original)):
+            continue
+        bound = ''.join(s['text'] for s in output if key in s['sourceSentenceIds'])
+        if _claim_text(original) not in _claim_text(bound):
+            raise ValueError('polish changed a bound claim')
+    dates = r'(?<!\d)[12]\d{3}年'
+    if re.findall(dates, ''.join(s['text'] for s in inputs.values())) != re.findall(
+            dates, ''.join(s['text'] for s in output)):
+        raise ValueError('polish changed a bound claim')
 
 
 def apply_polish(block, response):
@@ -318,6 +358,7 @@ def apply_polish(block, response):
         clauses = lambda value: Counter(compact(s) for s in re.split(r'[，,。.!！？?；;：:]', value) if compact(s))
         if compact(source_text) == compact(text) or clauses(source_text) == clauses(text):
             raise ValueError('compositionNotIntegrated')
+    _check_bound_claims(inputs, output)
     result=deepcopy(block);result['sentences']=output;result['text']=text;result['qualityState']='polished'
     return result
 
@@ -341,6 +382,11 @@ def retain_valid_composition(current, old, response):
         raise ValueError('retainedNotPolished')
     covered = {s['sentenceId'] for s in originals}
     added = [deepcopy(s) for s in current['sentences'] if s['sentenceId'] not in covered]
+    if added:
+        dated = [s['sentenceId'] for s in current['sentences']
+                 if ordering({'eventTime': s['time'], 'narrative': s['text']})[0] == 0]
+        if dated != [s['sentenceId'] for s in originals + added if s['sentenceId'] in dated]:
+            raise ValueError('retainedChronologyChanged')
     result = deepcopy(current)
     result['sentences'] = deepcopy(composed['sentences']) + added
     result['text'] = composed['text'] + ''.join(s['text'] for s in added)
@@ -370,7 +416,7 @@ def composition_error_code(error):
         return 'auditShape'
     if message in {'polish dropped a key qualifier', 'polish dropped negation', 'polish moved source timing/frequency',
                    'polish dropped time/frequency/numeric evidence', 'relative time lost its expression anchor',
-                   'polish invented a numeric fact'}:
+                   'polish invented a numeric fact', 'polish changed a bound claim'}:
         return 'qualifierMismatch'
     if message in {'polish omitted a confirmed fact', 'unknown/duplicate polished reference', 'composition does not cover exact sentence identities'}:
         return 'factCoverage'
