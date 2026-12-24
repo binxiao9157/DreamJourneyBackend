@@ -595,8 +595,10 @@ from app.services.formal_memory_conversation_snapshot import (
 )
 from app.domain.owner_truth.echo_exclusions import owner_instruction
 from app.services.echo_answer_turns import EchoTurn
+from app.services.owner_truth_memory_dialogue import avoid_repeated_question, gap_reply
 from app.services.owner_truth_echo_conversation_context import (
     answer_evidence,
+    needs_reference_clarification,
     invalid_evidence,
     OwnerTruthEchoConversationContextError,
     OwnerTruthEchoConversationContextService,
@@ -18238,6 +18240,8 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
                     context=text_session_context,
                     product_session_id=product_session_id,
                 )
+                if turn and turn.context_gap:
+                    text_conversation_context = replace(text_conversation_context, turns=())
                 recent_turns = text_conversation_context.prompt_turns
             except OwnerTruthEchoConversationContextError as exc:
                 raise HTTPException(
@@ -18255,6 +18259,7 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     instruction = owner_instruction(query)[0] if text_conversation_context is not None else None
+    clarify = turn is not None and not instruction and needs_reference_clarification(query, recent_turns)
     retrieval_query = query
     if text_conversation_context is not None and not instruction:
         retrieval_query = resolve_owner_truth_retrieval_query(
@@ -18263,7 +18268,7 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
             memory_dialogue_enabled=settings.owner_truth_memory_dialogue_enabled,
         ).retrieval_query
     with echo_phase("context"):
-        if instruction and ContextPacketBuilder.safety_allows_persona(query):
+        if (instruction or clarify) and ContextPacketBuilder.safety_allows_persona(query):
             safety = SAFETY_POLICY.evaluate(query)
             packet = {"safetyPolicy": safety.model_dump(mode="json"),
                       "aiDisclosure": safety.disclosure.model_dump(mode="json")}
@@ -18294,7 +18299,7 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
     )
     persona_scope = str(raw_persona_scope or "personal").strip().lower()
     search_question = public_search_question(query, recent_turns) if settings.echo_public_search_enabled else query
-    search_plan = public_query(search_question) if settings.echo_public_search_enabled else None
+    search_plan = public_query(search_question) if settings.echo_public_search_enabled and not clarify else None
     explicit_public_search = search_plan is not None and search_plan.kind in {"weather", "places"}
     requires_authorized_memory = (
         (persona_scope == "family" and not is_explicit_public_query(query) and not explicit_public_search)
@@ -18369,7 +18374,10 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
                 public_information.queried_at, len(public_information.sources), public_information.request_id,
             )
 
-    if instruction and provider_effects_allowed:
+    if clarify and provider_effects_allowed:
+        provider = "owner-conversation-policy"
+        answer_text = "你指的是哪件事？"
+    elif instruction and provider_effects_allowed:
         provider = "owner-conversation-policy"
         answer_text = {
             "stop": "好，我们先不聊这个。",
@@ -18585,6 +18593,9 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
             memory_handoff = "familyContribution"
         elif reason == "missingField":
             memory_handoff = "ownerInterview"
+        elif text_conversation_context is not None:
+            answer_text = gap_reply(query)
+            memory_handoff = "ownerInterview"
         else:
             answer_text = (
                 "关于这件事，我目前还了解得不够清楚。"
@@ -18605,16 +18616,19 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
         memory_outcome = "grounded"
     else:
         memory_outcome = "notApplicable"
+    if (turn and provider == "deepseek" and not requires_authorized_memory
+            and not memory_gap and not has_memory_citations and search_plan is None):
+        answer_text = avoid_repeated_question(query, answer_text, recent_turns, turn.asked if recent_turns else ())
     answer_id = "ans_" + secrets.token_hex(12)
     adopted_refs = {c["refId"] for c in citations}
     adopted = [s for s in selected if s["refId"] in adopted_refs]
     grounding_counts = {"selectedCount": len(selected), "adoptedCount": len(adopted),
                         "returnedCount": len(citations)} if formal else {}
-    if (
-        owner_truth_audit_context is not None
-        and isinstance(owner_truth_materialization, Mapping)
-        and str(owner_truth_materialization.get("contextHash") or "").strip()
-    ):
+
+    def record_answer_citations():
+        if (owner_truth_audit_context is None or not isinstance(owner_truth_materialization, Mapping)
+                or not str(owner_truth_materialization.get("contextHash") or "").strip()):
+            return answer_id
         try:
             with echo_phase("audit"):
                 audit = OwnerTruthAnswerCitationService(store, enabled=True).record_context_build(
@@ -18627,9 +18641,12 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
                     context_build=({**formal, "selectedContext": adopted,
                                     "groundingCounts": grounding_counts} if formal else owner_truth_materialization),
                 )
-            answer_id = audit.answer_id
+            return audit.answer_id
         except OwnerTruthMemoryProjectionError as error:
             raise _owner_truth_answer_citation_http_error(error) from error
+
+    if turn is None:
+        answer_id = record_answer_citations()
 
     if provider == "deepseek" and persona_scope == "personal" and requires_authorized_memory:
         logger.info(
@@ -18643,7 +18660,7 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
             # A reply can indirectly depend on an earlier answer, even on a retrieval miss.
             inherited = [ref for t in text_conversation_context.turns for ref in t.evidence]
             evidence = tuple({json.dumps(ref, sort_keys=True): ref for ref in (*evidence, *inherited)}.values())
-            # The citation writer already fenced the freshly materialized projection.
+            # The citation writer fences the freshly materialized projection.
             check = [ref for ref in evidence if ref.get("source") == "archive"
                      or (ref in inherited and ref.get("source") == "projection")]
             if check and invalid_evidence(store, text_session_context, check):
@@ -18706,7 +18723,10 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
             principal = _auth_session_service().resolve_access_token(_request_bearer_token(request))
             if not principal or principal.get("userId") != owner_subject_id:
                 raise HTTPException(403, detail="echo access changed")
-        return _echo_turn_response(turn.finish(answer, failed=provider == "service-fallback"))
+        # Publish citations only after the turn lock rejects cancelled or superseded attempts.
+        return _echo_turn_response(turn.finish(
+            answer, failed=provider == "service-fallback", record_citations=record_answer_citations,
+        ))
     return _echo_turn_response({"status":"answered", "answer":answer})
 
 

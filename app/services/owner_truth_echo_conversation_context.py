@@ -9,7 +9,7 @@ Formal facts remain independently selected from the current projection.
 
 from __future__ import annotations
 
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from datetime import datetime, timedelta, timezone
@@ -45,6 +45,12 @@ _FOLLOW_UP_REFERENCE = re.compile(
 def _is_follow_up_reference(text: str) -> bool:
     compact = re.sub(r"[\s，,。.!！?？]", "", text)
     return bool(_FOLLOW_UP_REFERENCE.fullmatch(compact) or re.fullmatch(r"(?:是)?哪一?年[呢呀]?", compact))
+
+
+def needs_reference_clarification(query, turns):
+    return _is_follow_up_reference(query) and not any(
+        t["role"] == "user" and not _is_follow_up_reference(t["text"]) for t in turns
+    )
 
 
 class OwnerTruthEchoConversationContextError(ValueError):
@@ -211,6 +217,9 @@ class OwnerTruthEchoConversationContextSnapshot:
 
 
 class OwnerTruthEchoConversationContextRepository(Protocol):
+    def context_savepoint(self) -> AbstractContextManager:
+        ...
+
     def read(
         self,
         *,
@@ -228,6 +237,8 @@ class OwnerTruthEchoConversationContextRepository(Protocol):
         user_text: str,
         assistant_text: str,
         evidence: tuple[dict, ...] = (),
+        expected_revision: int | None = None,
+        reset: bool = False,
     ) -> OwnerTruthEchoConversationContextSnapshot:
         ...
 
@@ -387,6 +398,9 @@ class InMemoryOwnerTruthEchoConversationContextRepository:
         from app.services.echo_answer_turns import memory_turn
         return memory_turn(self._answer_turns, self._lock, key, now)
 
+    def context_savepoint(self):
+        return nullcontext()
+
     def read(
         self,
         *,
@@ -430,6 +444,8 @@ class InMemoryOwnerTruthEchoConversationContextRepository:
         user_text: str,
         assistant_text: str,
         evidence: tuple[dict, ...] = (),
+        expected_revision: int | None = None,
+        reset: bool = False,
     ) -> OwnerTruthEchoConversationContextSnapshot:
         _assert_owner_context(context)
         product_session_id = _nonblank(
@@ -459,7 +475,9 @@ class InMemoryOwnerTruthEchoConversationContextRepository:
                     revision=existing.revision,
                     state="deduplicated",
                 )
-            turns = _merge_exchange(existing.turns, user_turn, assistant_turn, user_text, evidence)
+            if expected_revision is not None and existing.revision != expected_revision:
+                raise OwnerTruthEchoConversationContextError("context revision changed")
+            turns = _merge_exchange(() if reset else existing.turns, user_turn, assistant_turn, user_text, evidence)
             revision = existing.revision + 1
             self._records[key] = {
                 "turns": [item.persistence_contract() for item in turns],
@@ -488,6 +506,37 @@ class PostgresOwnerTruthEchoConversationContextRepository:
     def lock_turn(self, key, now):
         from app.services.echo_answer_turns import postgres_turn
         return postgres_turn(self._connection, key, now)
+
+    @contextmanager
+    def context_savepoint(self):
+        from psycopg import Error
+        try:
+            with self._connection.transaction():
+                yield
+        except Error as error:
+            raise OwnerTruthEchoConversationContextError("context write unavailable") from error
+
+    def expire_batch(self, *, apply=False, limit=200):
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("invalid cleanup batch size")
+        with self._cursor() as cur:
+            deleted = 0
+            if apply:
+                cur.execute("""WITH expired AS (
+                    SELECT vault_id, owner_subject_id, product_session_id
+                    FROM owner_truth.echo_conversation_contexts
+                    WHERE expires_at <= now() ORDER BY expires_at
+                    LIMIT %s FOR UPDATE SKIP LOCKED
+                ) DELETE FROM owner_truth.echo_conversation_contexts AS c USING expired AS e
+                  WHERE (c.vault_id, c.owner_subject_id, c.product_session_id)
+                      = (e.vault_id, e.owner_subject_id, e.product_session_id)
+                    AND c.expires_at <= now()""", (limit,))
+                deleted = cur.rowcount
+            cur.execute("""SELECT count(*) AS backlog,
+                           coalesce(extract(epoch FROM now()-min(expires_at)), 0)::bigint AS age
+                           FROM owner_truth.echo_conversation_contexts WHERE expires_at <= now()""")
+            stats = cur.fetchone()
+            return dict(deleted=deleted, backlog=stats["backlog"], oldestExpiredSeconds=stats["age"])
 
     def read(
         self,
@@ -540,6 +589,8 @@ class PostgresOwnerTruthEchoConversationContextRepository:
         user_text: str,
         assistant_text: str,
         evidence: tuple[dict, ...] = (),
+        expected_revision: int | None = None,
+        reset: bool = False,
     ) -> OwnerTruthEchoConversationContextSnapshot:
         _assert_owner_context(context)
         product_session_id = _nonblank(
@@ -592,7 +643,9 @@ class PostgresOwnerTruthEchoConversationContextRepository:
                     revision=int(row["revision"]),
                     state="deduplicated",
                 )
-            turns = _merge_exchange(existing, *new_turns, user_text, evidence)
+            if expected_revision is not None and (int(row["revision"]) if row else 0) != expected_revision:
+                raise OwnerTruthEchoConversationContextError("context revision changed")
+            turns = _merge_exchange(() if reset else existing, *new_turns, user_text, evidence)
             revision = 1 if row is None else int(row["revision"]) + 1
             payload = [item.persistence_contract() for item in turns]
             if row is None:

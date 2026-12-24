@@ -1,0 +1,11 @@
+[Unit]
+Description=Expire one batch of private Echo conversation contexts
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/services/dreamjourney/DreamJourneyBackend
+ExecStart=/usr/bin/docker compose exec -T api python scripts/expire_echo_contexts.py --apply
+TimeoutStartSec=45s
+UMask=0077

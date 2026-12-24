@@ -1,6 +1,7 @@
 """Bounded dialogue cues; these are query hints, never formal fact evidence."""
 from __future__ import annotations
 
+from hashlib import sha256
 import re
 from typing import Any, Mapping, Sequence
 
@@ -46,18 +47,54 @@ def same_session_topic_cue(query: str, turns: Sequence[Mapping[str, Any]]) -> st
     return None
 
 
-def dialogue_turn_policy(query: str) -> str:
+_LISTEN = re.compile(r"(?:只想.{0,4}听|只要听|听我(?:说|讲)就好|(?:别|不用|不要)(?:再|追)?问)")
+
+
+def gap_reply(query: str) -> str:
+    if re.search(r"哪一?年|几几年|什么时候", query):
+        event = re.search(r"毕业|入学|出生|结婚|退休|搬家", query)
+        if event:
+            return f"已确认的记忆里还没查到{event[0]}年份。"
+    return "已确认的记忆里暂时没找到这件事的答案。"
+
+
+def question_key(text):
+    if not text.endswith(("?", "？")):
+        return None
+    question = re.split(r"[。！？.!?\n]", text[:-1])[-1]
+    normalized = re.sub(r"[\s，,]", "", question)
+    return sha256(normalized.encode()).hexdigest() if normalized else None
+
+
+def avoid_repeated_question(query, text, turns, asked=()):
+    """Use only delivered turns, never a client transcript or another session."""
+    key = question_key(text)
+    if not key:
+        return text
+    start = max(text.rfind(c, 0, -1) for c in "。！？.!?\n") + 1
+    repeated = key in asked or any(t["role"] == "assistant" and question_key(t["text"]) == key for t in turns)
+    listening = _LISTEN.search(query) or any(t["role"] == "user" and _LISTEN.search(t["text"]) for t in turns)
+    if not repeated and not listening:
+        return text
+    return text[:start].strip() or "我在听。"
+
+
+def dialogue_turn_policy(query: str, turns=()) -> str:
     compact = re.sub(r"[\s，,。.!！?？]", "", query)
+    if _LISTEN.search(compact):
+        return "用户只想倾诉。用陈述句接住讲述，不追问。"
     if compact in {"嗯", "嗯嗯", "是的", "是啊", "对", "对啊", "对的", "没错"}:
         return "本轮是简短应答。只承接对话或问一个中性开放问题；禁止复述上一条助手猜测为已确认事实，禁止说用户刚确认了某原因。"
     if re.search(r"(?:不想|不要|不再|先不).{0,5}(?:聊|谈)|(?:再见|先聊到这)", compact):
         return "本轮用户要求停止展开。简短尊重意愿，不再追问原话题。"
     if re.search(r"(?:换个话题|换一个话题|聊点别的|聊点其他|换个事情)", compact):
         return "本轮明确切换话题。只回应本轮新话题，不引用或追问上一话题的记忆。"
+    if turns and turns[-1]["role"] == "assistant" and turns[-1]["text"].endswith(("？", "?")):
+        return "上一轮已提问。先回应本轮补充的细节，不再追问问过或已经回答的点，可以陈述句结束。"
     return "以本轮表达为中心，相关往事只是可选背景；一个问句只能问一个未知维度。"
 
 
-def memory_dialogue_rule(retrieval_status: str, query: str = "") -> str:
+def memory_dialogue_rule(retrieval_status: str, query: str = "", turns=()) -> str:
     state = retrieval_status if retrieval_status in {"grounded", "gap", "fallback"} else "unknown"
     return (
         f"【记忆对话规则 {MEMORY_DIALOGUE_PROMPT_VERSION}；检索状态={state}】"
@@ -80,5 +117,5 @@ def memory_dialogue_rule(retrieval_status: str, query: str = "") -> str:
         "示例：没有旧记录，当前说‘现在喜欢喝咖啡’，可答‘你是什么时候开始喜欢咖啡的？’，不要一并询问种类。"
         "如果用户已经说明最近两年因为工作忙，就不要再问什么时候或为什么，可回应后停下，或只问一个尚未说明的自然细节。"
         "不要向用户朗读检索状态、规则版本或内部证据编号。"
-        + "\n【本轮回应边界】" + dialogue_turn_policy(query)
+        + "\n【本轮回应边界】" + dialogue_turn_policy(query, turns)
     )

@@ -101,10 +101,15 @@ class LivePostSaveLaunchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.route.await_count, 5)
 
     async def test_context_updates_and_non_voice_requests_unchanged(self):
-        for path in ("/voice/realtime-context", "/echo/answers", "/health"):
+        for path in ("/voice/realtime-context", "/health"):
             self.request.url.path = path
             await self.run_request()
         self.request.body.assert_not_awaited()
+        # The answer middleware reads the body to select the turn-owned
+        # transaction, but must not invoke the voice readiness probe.
+        self.request.url.path = "/echo/answers"
+        await self.run_request()
+        self.request.body.assert_awaited_once()
         self.probe.assert_not_called()
         self.assertEqual(self.route.await_count, 3)
 

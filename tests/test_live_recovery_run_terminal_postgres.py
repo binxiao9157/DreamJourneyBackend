@@ -117,6 +117,81 @@ def _check_empty_snapshot_no_change_finishes(lane):
 
 
 class RecoveryRunTerminalPostgresTests(unittest.TestCase):
+    def test_launch_waits_only_for_active_queued_projection_behind_current_versions(self):
+        from types import SimpleNamespace
+        from app.async_effects.repository import PostgresEffectKernelRepository
+        from app.services.owner_truth_memory_projection_effects import build_memory_projection_rebuild_effect_intent_for_version
+        from app.services.postgres_store import PostgresStore
+        with lane() as (conn, _, run, *_):
+            owner = run['owner_subject_id']
+            # Run the actual scheduling query inside the fixture's rollback-only transaction.
+            reader = SimpleNamespace(_fetchone=lambda sql, params: conn.execute(sql, params).fetchone())
+            def pending():
+                return PostgresStore.live_owner_projection_pending(reader, owner)
+            conn.execute("INSERT INTO owner_truth.memory_revisions(vault_id,revision) VALUES(%s,1)", (owner,))
+            conn.execute("""INSERT INTO owner_truth.memory_projection_checkpoints
+                (vault_id,authority_epoch,owner_subject_id,projection_source,state,entry_count,source_hash,
+                 projection_hash,schema_version,created_at,updated_at,rights_revision,rights_event_hash,memory_revision)
+                SELECT owner_subject_id, authority_epoch, owner_subject_id, projection_source, 'ready',
+                       entry_count, source_hash, projection_hash, schema_version, created_at, updated_at,
+                       0, 'none', 1
+                FROM owner_truth.memory_projection_checkpoints WHERE vault_id=%s""", (run['vault_id'],))
+            conn.execute("UPDATE owner_truth.memory_revisions SET revision=2 WHERE vault_id=%s", (owner,))
+            self.assertFalse(pending())
+            PostgresEffectKernelRepository(conn).accept(build_memory_projection_rebuild_effect_intent_for_version(
+                context=OwnerTruthCommandContext(vault_id=owner, owner_subject_id=owner, actor_subject_id=owner),
+                memory_version_id=str(uuid4()), memory_version=1, authority_epoch=0, content_hash='a'*64))
+            self.assertTrue(pending())
+            conn.execute("""UPDATE owner_truth.memory_projection_checkpoints
+                            SET memory_revision=2, state='ready' WHERE vault_id=%s""", (owner,))
+            self.assertFalse(pending())
+            for revision, state in [(1, 'active'), (2, 'revoked')]:
+                conn.execute("""INSERT INTO owner_truth.projection_rights_events
+                    (vault_id,authority_epoch,revision,owner_subject_id,rights_state,event_hash,command_id_hash)
+                    VALUES(%s,0,%s,%s,%s,%s,%s)""", (owner, revision, owner, state,
+                                                       str(revision)*64, str(revision+2)*64))
+                self.assertEqual(pending(), state == 'active')
+
+    def test_expiry_preview_lock_renewal_batch_rollback_and_dedupe(self):
+        from app.services.owner_truth_echo_conversation_context import PostgresOwnerTruthEchoConversationContextRepository
+        with lane() as (conn, _, run, _, args):
+            ctx = args["context"]
+            repo = PostgresOwnerTruthEchoConversationContextRepository(conn)
+            before = conn.execute("SELECT count(*) AS n FROM owner_truth.echo_answer_turns").fetchone()
+            self.assertGreater(before["n"], 0)
+            for name in ["expired", "forgotten", "active", "on-read"]:
+                repo.append_exchange(context=ctx, product_session_id=name, request_id=name,
+                                     user_text="旧问题", assistant_text="旧回复")
+            conn.execute("""UPDATE owner_truth.echo_conversation_contexts SET expires_at=now()
+                         WHERE product_session_id IN ('expired','forgotten','on-read')""")
+            self.assertFalse(repo.read(context=ctx, product_session_id="on-read").turns)
+            self.assertEqual(repo.expire_batch(apply=False)["backlog"], 2)
+            with self.assertRaisesRegex(RuntimeError, "rollback"):
+                with conn.transaction():
+                    self.assertEqual(repo.expire_batch(apply=True, limit=1)["backlog"], 1)
+                    raise RuntimeError("rollback")
+            self.assertEqual(repo.expire_batch(apply=True)["deleted"], 2)
+            self.assertEqual(repo.expire_batch(apply=True)["deleted"], 0)
+            self.assertTrue(repo.read(context=ctx, product_session_id="active").turns)
+            self.assertEqual(before, conn.execute("SELECT count(*) AS n FROM owner_truth.echo_answer_turns").fetchone())
+
+            # A second connection is renewing this expired row. Never block or
+            # delete its new version, even when the first scan saw it expired.
+            with psycopg.connect(os.environ["TEST_LIVE_RECOVERY_DSN"]) as other:
+                other.execute("""INSERT INTO owner_truth.echo_conversation_contexts
+                    (vault_id,owner_subject_id,product_session_id,expires_at) VALUES (%s,%s,'renew',now())""",
+                    (ctx.vault_id, ctx.owner_subject_id))
+                other.commit()
+                try:
+                    other.execute("""UPDATE owner_truth.echo_conversation_contexts SET expires_at=now()+interval '1 day'
+                                     WHERE product_session_id='renew'""")
+                    self.assertEqual(repo.expire_batch(apply=True)["deleted"], 0)
+                    other.commit()
+                    self.assertEqual(repo.expire_batch(apply=True)["backlog"], 0)
+                finally:
+                    other.rollback()
+                    other.execute("DELETE FROM owner_truth.echo_conversation_contexts WHERE product_session_id='renew'")
+
     def test_close_and_restarted_scan_keep_lease_cutoff_and_no_change_gap(self):
         for scan_first in (False, True):
             with self.subTest(scan_first=scan_first), lane() as (conn, repo, run, snap, args):

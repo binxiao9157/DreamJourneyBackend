@@ -2202,14 +2202,18 @@ class PostgresStore:
             FROM owner_truth.vaults v
             LEFT JOIN owner_truth.memory_projection_checkpoints c
               ON c.vault_id = v.vault_id AND c.authority_epoch = v.authority_epoch
+            LEFT JOIN owner_truth.memory_revisions m ON m.vault_id = v.vault_id
+            LEFT JOIN LATERAL (
+                SELECT rights_state, revision FROM owner_truth.projection_rights_events
+                WHERE vault_id=v.vault_id AND authority_epoch=v.authority_epoch
+                ORDER BY revision DESC LIMIT 1
+            ) rights ON TRUE
             WHERE v.vault_id = %s AND v.owner_subject_id = v.vault_id
               AND v.status = 'active'
-              AND (c.vault_id IS NULL OR c.state = 'rebuilding')
-              AND COALESCE((
-                  SELECT rights_state FROM owner_truth.projection_rights_events
-                  WHERE vault_id = v.vault_id AND authority_epoch = v.authority_epoch
-                  ORDER BY revision DESC LIMIT 1
-              ), 'active') = 'active'
+              AND (c.vault_id IS NULL OR c.state = 'rebuilding'
+                   OR c.memory_revision < COALESCE(m.revision,0)
+                   OR c.rights_revision < COALESCE(rights.revision,0))
+              AND COALESCE(rights.rights_state,'active') = 'active'
               AND EXISTS (
                   SELECT 1 FROM async_effects.jobs j
                   WHERE j.vault_id = v.vault_id AND j.owner_subject_id = v.owner_subject_id

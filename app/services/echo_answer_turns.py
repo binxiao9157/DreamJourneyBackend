@@ -8,8 +8,11 @@ from uuid import uuid4
 
 from fastapi import HTTPException
 
-from app.services.owner_truth_echo_conversation_context import invalid_evidence
+from app.services.owner_truth_echo_conversation_context import (
+    OwnerTruthEchoConversationContextError, invalid_evidence,
+)
 from app.services.echo_formal_evidence import internal_text
+from app.services.owner_truth_memory_dialogue import question_key
 
 
 def _deny(code, status=409):
@@ -33,7 +36,10 @@ def memory_turn(records, lock, key, now):
         last = max((r for k, r in records.items() if k[:-1] == key[:-1]),
                    key=lambda r: r["ordinal"], default={})
         row = deepcopy(records.get(key, {}))
-        yield row, deepcopy(last)
+        previous = deepcopy(last)
+        yield row, previous
+        if previous != last:
+            last["body"] = previous["body"]
         if row:
             row.setdefault("ordinal", last.get("ordinal", 0) + 1)
             records[key] = row
@@ -76,7 +82,11 @@ def postgres_turn(connection, key, now):
                   AND client_turn_id=%s FOR UPDATE""", key)
             original = cur.fetchone() or {}
         row = deepcopy(original)
-        yield row, last
+        previous = deepcopy(last)
+        yield row, previous
+        if previous != last:
+            cur.execute("UPDATE owner_truth.echo_answer_turns SET body=%s WHERE ordinal=%s",
+                        (Jsonb(previous["body"]), last["ordinal"]))
         if row == original:
             return
         if not original:
@@ -102,6 +112,8 @@ class EchoTurn:
         self.attempt = uuid4().hex
         self.evidence = ()
         self.parent_query = None
+        self.context_gap = False
+        self.asked = ()
 
     @contextmanager
     def locked(self):
@@ -152,6 +164,26 @@ class EchoTurn:
         with self.locked() as (row, last, _, now):
             return self._result(row, last, now)
 
+    def _sync(self, row):
+        body = row["body"]
+        answer = body["answer"]
+        repo = self.store.owner_truth_echo_conversation_context_repository()
+        # Keep the delivery receipt if the optional context write fails. The
+        # turn lock and evidence checks are outside this database savepoint.
+        try:
+            with repo.context_savepoint():
+                snapshot = repo.append_exchange(
+                    context=self.context, product_session_id=self.session, request_id=row["client_turn_id"],
+                    user_text=body.get("combined", body["query"]),
+                    assistant_text=answer["text"] if body["delivery"] in ("displayed", "completed") else "",
+                    evidence=tuple(body["evidence"]), expected_revision=answer["conversationContext"]["revision"],
+                    reset=body.get("contextGap", False))
+            body["summary"] = snapshot.public_summary(source="server")
+            return True
+        except OwnerTruthEchoConversationContextError:
+            body["summary"] = dict(answer["conversationContext"], source="serverUnavailable")
+            return False
+
     def begin(self, query, payload):
         from app.domain.owner_truth.echo_exclusions import owner_instruction
         channel = payload.get("deliveryChannel", "text")
@@ -176,6 +208,17 @@ class EchoTurn:
                 instruction = owner_instruction(query)[0]
                 body = dict(query=query, channel=channel,
                             barrier=self.turn if instruction else previous.get("barrier"))
+                if previous.get("contextGap") and not previous.get("summary"):
+                    body["contextGap"] = True
+                if (previous.get("summary") or {}).get("source") == "serverUnavailable":
+                    # Repair only the immediate predecessor, never an old topic.
+                    body["contextGap"] = bool(instruction or
+                        invalid_evidence(self.store, self.context, previous["evidence"]) or not self._sync(last))
+                # The prompt covers only three exchanges. Carry no extra text
+                # across that boundary, only the last five delivered questions.
+                if (not instruction and not body.get("contextGap") and previous.get("asked")
+                        and not invalid_evidence(self.store, self.context, previous.get("evidence", ()))):
+                    body["asked"] = previous["asked"]
                 if parent and not instruction:
                     if previous.get("delivery") or owner_instruction(previous["query"])[0]:
                         _deny("echoReplacementChanged")
@@ -184,7 +227,8 @@ class EchoTurn:
                     if len(query) > 2000:
                         _deny("echoSupplementTooLong", 400)
                     body["combined"] = query
-                elif (not parent and previous and previous.get("delivery") in (None, "started")
+                elif (not parent and previous and not body.get("contextGap")
+                      and previous.get("delivery") in (None, "started")
                       and not invalid_evidence(self.store, self.context, previous.get("evidence", ()))):
                     # Admitting the next turn closes the previous delivery window.
                     # A lost receipt proves only the owner's question, never the reply.
@@ -195,11 +239,13 @@ class EchoTurn:
                 row.update(client_turn_id=self.turn, request_hash=digest, authority_epoch=epoch,
                            expires_at=now + timedelta(hours=24), body=body)
             self.parent_query = body.get("parent")
+            self.context_gap = body.get("contextGap", False)
+            self.asked = tuple(body.get("asked", ()))
             row["state"] = "processing"
             body.update(attempt=self.attempt, deadline=now.timestamp() + 120)
         return None
 
-    def finish(self, answer, *, failed=False):
+    def finish(self, answer, *, failed=False, record_citations=None):
         with self.locked() as (row, last, _, now):
             if (not row or row["ordinal"] != last["ordinal"] or row["state"] != "processing"
                     or row["body"]["attempt"] != self.attempt):
@@ -209,6 +255,8 @@ class EchoTurn:
                 return {"status": "failed", "retryable": True, "shouldPlay": False}
             if invalid_evidence(self.store, self.context, self.evidence):
                 _deny("echoEvidenceChanged")
+            if record_citations is not None:
+                answer["answerId"] = record_citations()
             row["state"] = "answered"
             row["body"].update(answer=answer, evidence=list(self.evidence))
             return dict(status="answered", shouldPlay=row["body"]["channel"] == "live", answer=answer)
@@ -218,6 +266,22 @@ class EchoTurn:
                            "channel","answerId","state","playbackAttemptId","playedSegments"}:
             _deny("invalidEchoReceipt", 400)
         channel, state = payload.get("channel"), payload.get("state")
+        if channel == "text" and state == "cancelled":
+            if {"answerId", "playbackAttemptId", "playedSegments"} & payload.keys():
+                _deny("invalidTextReceipt", 400)
+            with self.locked() as (row, last, _, now):
+                if not row:
+                    _deny("echoTurnNotFound", 404)
+                body = row["body"]
+                if body.get("delivery") == state:
+                    return dict(state=state)
+                if (row["ordinal"] != last["ordinal"] or body["channel"] != "text"
+                        or body.get("delivery")):
+                    _deny("echoDeliveryMismatch")
+                # Keep only the deduplication fence, not an undisplayed answer.
+                row.update(state="superseded", body=dict(channel="text", delivery=state,
+                           barrier=body.get("barrier"), contextGap=body.get("contextGap", False)))
+                return dict(state=state)
         attempt = None
         if channel == "live":
             attempt = _id(payload.get("playbackAttemptId"))
@@ -233,6 +297,9 @@ class EchoTurn:
                 _deny("echoDeliveryMismatch")
             existing = body.get("delivery")
             if existing in ("completed", "displayed", "interrupted", "notStarted"):
+                if (existing == state and row["ordinal"] == last["ordinal"]
+                        and body["summary"]["source"] == "serverUnavailable"):
+                    self._sync(row)
                 return dict(state=existing, conversationContext=body["summary"])
             if row["ordinal"] != last["ordinal"]:
                 _deny("echoTurnSuperseded")
@@ -246,12 +313,9 @@ class EchoTurn:
             answer = body["answer"]
             if state == "started":
                 return dict(state=state, conversationContext=answer["conversationContext"])
+            if state in ("displayed", "completed") and (key := question_key(answer["text"])):
+                body["asked"] = [*body.get("asked", ()), key][-5:]
             # The current SDK supplies a whole-reply terminal callback, no reliable
             # word offsets. Never infer a prefix from subtitle or elapsed time.
-            full = state in ("displayed", "completed")
-            snapshot = self.store.owner_truth_echo_conversation_context_repository().append_exchange(
-                context=self.context, product_session_id=self.session, request_id=self.turn,
-                user_text=body.get("combined", body["query"]), assistant_text=answer["text"] if full else "",
-                evidence=tuple(body["evidence"]))
-            body["summary"] = snapshot.public_summary(source="server")
+            self._sync(row)
             return dict(state=state, conversationContext=body["summary"])

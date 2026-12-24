@@ -29,7 +29,7 @@ PostgresMigrator(dsn=DSN,migrations_dir=default_migrations_dir(),build_id='local
 with psycopg.connect(DSN) as c:
     c.execute("INSERT INTO registration_records(kind,id,payload) VALUES ('seats',%s,%s)",
               (main.stable_user_id('13900000432'), json.dumps({"status":"occupied","source":"local-live-smoke"})))
-store=PostgresStore(dsn=DSN,pool_min_size=1,pool_max_size=5);store.open_pool(wait=True)
+store=PostgresStore(dsn=DSN,pool_min_size=1,pool_max_size=1);store.open_pool(wait=True)
 main.store=store
 main.settings=replace(main.settings,owner_truth_live_recovery_enabled=True,owner_truth_live_long_memory_pipeline_enabled=True)
 main.BACKEND_API_TOKEN='';main.AUTH_LEGACY_PHONE_LOGIN_ENABLED=True
@@ -114,23 +114,57 @@ try:
     entered,release=threading.Event(),threading.Event()
     def answer(**kwargs):
         assert store._current_uow.get() is None, 'provider held a database connection'
+        assert store.uow_metrics()['pool']['poolAvailable'] == 1
+        if kwargs['query'].endswith('只聊住宿'):
+            return '只讨论住宿。'
         entered.set()
         assert release.wait(8)
         return '已显示的回答。'
     scope=dict(userId=owner,productSessionId='personal-live',clientTurnId='first')
     question=dict(scope,query='聊聊书法吧',deliveryChannel='text')
+    def probe():
+        waits, samples = [], []
+        checkout = store._pool.getconn
+        def timed_checkout(**kwargs):
+            start = time.perf_counter()
+            conn = checkout(**kwargs)
+            waits.append((time.perf_counter() - start)*1000)
+            return conn
+        with patch.object(store._pool, 'getconn', side_effect=timed_checkout):
+            for _ in range(20):
+                start = time.perf_counter()
+                response = client.get('/config/runtime', headers=headers)
+                assert response.status_code == 200, response.status_code
+                samples.append((time.perf_counter()-start)*1000)
+        assert len(waits) >= len(samples)
+        def p95(values):
+            return round(sorted(values)[int((len(values)-1)*.95)], 3)
+        return dict(checkoutP95ms=p95(waits), configP95ms=p95(samples), requests=len(samples), errors=0)
+    baseline = probe()
     with patch.object(main.DeepSeekEchoAnswerProxy,'request_answer',side_effect=answer) as proxy, ThreadPoolExecutor() as pool:
         first=pool.submit(client.post,'/echo/answers',headers=headers,json=question)
         try:
             assert entered.wait(4), first.result().text if first.done() else 'model never called'
+            start = time.perf_counter()
+            stalled = probe()
             for route,payload in [('/echo/answers',question),('/echo/answers/status',scope)]:
                 check=client.post(route,headers=headers,json=payload)
                 assert check.status_code==202 and check.json()['status']=='processing',check.text
+            time.sleep(max(0, 2.5 - (time.perf_counter() - start)))
+            results['slow-provider'] = dict(control=baseline, delayed=stalled,
+                waitSeconds=round(time.perf_counter()-start, 3), poolSize=1)
         finally:
             release.set()
         response=first.result()
         assert response.status_code==200,response.text
         aid=response.json()['answer']['answerId']
+        from app.services.owner_truth_echo_conversation_context import PostgresOwnerTruthEchoConversationContextRepository
+        def injected_failure(repo, **kwargs):
+            repo._connection.execute("SELECT 1/0")
+        with patch.object(PostgresOwnerTruthEchoConversationContextRepository, 'append_exchange', injected_failure):
+            ack=client.post('/echo/answers/delivery',headers=headers,json=dict(scope,answerId=aid,channel='text',state='displayed'))
+            assert ack.json()['conversationContext']['source']=='serverUnavailable', ack.text
+            assert client.post('/echo/answers/status', headers=headers, json=scope).json()['delivery']=='displayed'
         for _ in range(2):
             ack=client.post('/echo/answers/delivery',headers=headers,json=dict(scope,answerId=aid,channel='text',state='displayed'))
             assert ack.status_code==200 and ack.json()['conversationContext']['revision']==1,ack.text
@@ -146,14 +180,62 @@ try:
                               json=dict(receipt, state=state, playedSegments=segments))
             assert ack.status_code == 200 and ack.json()['conversationContext']['revision'] == revision, ack.text
         assert not client.post('/echo/answers/status', headers=headers, json=live).json()['shouldPlay']
+        entered.clear()
+        release.clear()
+        cancelled = dict(scope, clientTurnId='cancelled')
+        pending = pool.submit(client.post, '/echo/answers', headers=headers,
+                              json=dict(cancelled, query='聊聊旅行', deliveryChannel='text'))
+        try:
+            assert entered.wait(4)
+            for _ in range(2):
+                ack = client.post('/echo/answers/delivery', headers=headers,
+                                  json=dict(cancelled, channel='text', state='cancelled'))
+                assert ack.json() == {'state':'cancelled'}, ack.text
+        finally:
+            release.set()
+        assert pending.result().status_code == 409
+        status = client.post('/echo/answers/status', headers=headers, json=cancelled).json()
+        assert status['status'] == 'superseded' and 'answer' not in status
+        results['slow-provider']['cancelledBeforeCommit'] = True
+
+        for action in ('replaced', 'revoked'):
+            entered.clear()
+            release.clear()
+            old = dict(scope, productSessionId=action, clientTurnId='old')
+            pending = pool.submit(client.post, '/echo/answers', headers=headers,
+                                  json=dict(old, query='聊聊旅行', deliveryChannel='text'))
+            try:
+                assert entered.wait(4)
+                if action == 'replaced':
+                    replacement = client.post('/echo/answers', headers=headers, json=dict(
+                        old, clientTurnId='new', replacesTurnId='old', query='只聊住宿', deliveryChannel='text'))
+                    assert replacement.status_code == 200, replacement.text
+                    assert replacement.json()['answer']['text'] == '只讨论住宿。'
+                else:
+                    with psycopg.connect(DSN) as c:
+                        c.execute("SET LOCAL lock_timeout='1s'")
+                        assert c.execute("""UPDATE owner_truth.vaults SET authority_epoch=authority_epoch+1
+                                            WHERE vault_id=%s AND owner_subject_id=%s""", (owner,owner)).rowcount == 1
+            finally:
+                release.set()
+            assert pending.result().status_code == 409
+            assert client.post('/echo/answers/status', headers=headers, json=old).status_code == 409
+            with psycopg.connect(DSN) as c:
+                assert c.execute("""SELECT body->'answer' FROM owner_truth.echo_answer_turns
+                                    WHERE vault_id=%s AND product_session_id=%s AND client_turn_id='old'""",
+                                 (owner,action)).fetchone() == (None,)
+            results['slow-provider'][action+'BeforeCommit'] = True
     with psycopg.connect(DSN) as c:
         c.execute("UPDATE owner_truth.echo_answer_turns SET expires_at=NOW() WHERE vault_id=%s",(owner,))
     assert client.post('/echo/answers/status',headers=headers,json=scope).status_code==409
     with psycopg.connect(DSN) as c:
         assert c.execute("""SELECT count(*),count(body),count(request_hash) FROM owner_truth.echo_answer_turns
-                            WHERE vault_id=%s AND state='expired'""", (owner,)).fetchone() == (2, 0, 2)
+                            WHERE vault_id=%s AND state='expired'""", (owner,)).fetchone() == (6, 0, 6)
     results['echo-turns']=dict(concurrent=True,connectionReleased=True,deliveredOnce=True,expiredReplayDenied=True,
                                expiredBodiesRemoved=True)
+    store.close_pool()
+    store=PostgresStore(dsn=DSN,pool_min_size=1,pool_max_size=5);store.open_pool(wait=True)
+    main.store=store
     capture=OwnerTruthCommandAuthorizationCapture(feature='ownerTruthCandidateReview',policy_version='local-test',policy_revision=1,
         emergency_revision=0,account_generation_hash='a'*64,decision_id_hash='b'*64,audience='authenticated',cohort='internal',client_build=1,
         expires_at=(datetime.now(timezone.utc)+timedelta(minutes=20)).isoformat())

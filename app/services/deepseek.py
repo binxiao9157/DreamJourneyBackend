@@ -2339,7 +2339,7 @@ class DeepSeekEchoAnswerProxy:
         dialogue_rule = ""
         if self.settings.owner_truth_memory_dialogue_enabled and normalized_scope == "personal":
             from app.services.owner_truth_memory_dialogue import memory_dialogue_rule
-            dialogue_rule = memory_dialogue_rule(memory_retrieval_status, normalized_query)
+            dialogue_rule = memory_dialogue_rule(memory_retrieval_status, normalized_query, normalized_recent_turns)
             if not memory_required:
                 role_rule = (
                     "你是用户自己的寻梦环游 AI 助手，不得冒充用户本人。"

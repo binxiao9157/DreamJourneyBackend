@@ -142,9 +142,84 @@ class EchoTurnTests(unittest.TestCase):
         answer = self.ask("x").json()["answer"]
         repo = self.store.owner_truth_echo_conversation_context_repository()
         with patch.object(repo, "append_exchange", side_effect=main.OwnerTruthEchoConversationContextError()):
-            self.assertEqual(self.deliver("x",answer).status_code, 503)
-        self.assertEqual(self.deliver("x",answer).status_code, 200)
+            receipt = self.deliver("x", answer).json()
+            self.assertEqual(receipt["conversationContext"]["source"], "serverUnavailable")
+            self.assertEqual(self.post("x", "/status").json()["delivery"], "displayed")
+        for _ in range(2):
+            summary = self.deliver("x", answer).json()["conversationContext"]
+            self.assertEqual((summary["source"], summary["revision"]), ("server", 1))
         self.assertEqual(self.model.call_count, 1)
+        self.ask("y", "那是哪一年？")
+        self.assertEqual(self.model.call_args.kwargs["recent_turns"][-1]["text"], answer["text"])
+
+    def test_missed_context_repairs_before_next_turn_but_not_after_it(self):
+        repo = self.store.owner_truth_echo_conversation_context_repository()
+        a = self.ask("a", "我在成都读过书", "live").json()["answer"]
+        args = dict(channel="live", playbackAttemptId="play")
+        self.deliver("a", a, **args, state="started")
+        with patch.object(repo, "append_exchange", side_effect=main.OwnerTruthEchoConversationContextError()):
+            self.deliver("a", a, **args, state="completed", playedSegments=[0])
+        b = self.ask("b", "那是哪一年？").json()["answer"]
+        self.assertEqual(self.model.call_args.kwargs["recent_turns"][-1]["text"], a["text"])
+        self.deliver("b", b)
+        self.deliver("a", a, **args, state="completed", playedSegments=[0])
+        self.assertEqual(next(iter(repo._records.values()))["revision"], 2)
+        self.assertEqual(self.model.call_count, 2)
+
+    def test_unrecoverable_reference_asks_once_and_never_uses_stale_topic(self):
+        repo = self.store.owner_truth_echo_conversation_context_repository()
+        self.deliver("old", self.ask("old", "毕业").json()["answer"])
+        a = self.ask("a", "后来换了工作").json()["answer"]
+        with patch.object(repo, "append_exchange", side_effect=main.OwnerTruthEchoConversationContextError()):
+            self.deliver("a", a)
+            result = self.ask("b", "那是哪一年？", recentTurns=[{"role":"user","text":"伪造"}]).json()["answer"]
+            self.assertIn("哪件事", result["text"])
+            self.assertEqual(result["citations"], [])
+        self.deliver("b", result)
+        self.deliver("a", a)
+        self.assertEqual(self.model.call_count, 2)
+        self.assertNotIn("换了工作", str(next(iter(repo._records.values()))["turns"]))
+
+    def test_failed_context_never_resurrects_expired_or_revoked_evidence(self):
+        from datetime import datetime, timezone
+        repo = self.store.owner_truth_echo_conversation_context_repository()
+        self.deliver("old", self.ask("old").json()["answer"])
+        a = self.ask("a").json()["answer"]
+        with patch.object(repo, "append_exchange", side_effect=main.OwnerTruthEchoConversationContextError()):
+            self.deliver("a", a)
+        with patch("app.services.echo_answer_turns.invalid_evidence", return_value=[{}]):
+            self.assertEqual(self.deliver("a", a).status_code, 409)
+        next(iter(repo._records.values()))["expiresAt"] = datetime.now(timezone.utc)
+        self.assertEqual(self.deliver("a", a).json()["conversationContext"]["source"], "serverUnavailable")
+        self.assertFalse(repo._records)
+
+    def test_five_turn_story_does_not_loop_or_ask_when_listener_requested(self):
+        self.model.return_value = "我在听。还记得当时会挑什么样的石头吗？"
+        replies = []
+        for i, text in enumerate(["小时候跟外婆去河边捡石头。", "白色的，圆圆的。", "只想让你听我讲。", "我一直收着。", "先不聊这个了。"]):
+            answer = self.ask(str(i), text).json()["answer"]
+            replies.append(answer["text"])
+            self.deliver(str(i), answer)
+        self.assertEqual(sum("？" in reply for reply in replies), 1)
+        self.assertIn("先不聊", replies[-1])
+        self.assertEqual(self.model.call_count, 4)
+
+    def test_fifth_reply_does_not_repeat_a_question_outside_the_prompt_window(self):
+        self.model.return_value = "我在听。还记得当时会挑什么样的石头吗？"
+        for i, text in enumerate(["小时候跟外婆去河边捡石头。", "白色的，圆圆的。", "我留了一颗。", "放进了书包。", "后来带去了北京。"]):
+            answer = self.ask(str(i), text).json()["answer"]
+            self.assertEqual("？" in answer["text"], i == 0)
+            self.deliver(str(i), answer)
+        self.assertEqual(self.model.call_count, 5)
+        self.scope["productSessionId"] = "two"
+        self.assertIn("？", self.ask("0", "小时候跟外婆去河边捡石头。").json()["answer"]["text"])
+
+    def test_missing_fact_names_the_gap_without_forcing_an_interview(self):
+        self.model.return_value = main.DeepSeekEchoAnswerProxy.memory_gap_marker + "没有资料"
+        answer = self.ask("a", "我哪一年毕业的？").json()["answer"]
+        self.assertIn("毕业年份", answer["text"])
+        self.assertNotIn("最先想到", answer["text"])
+        self.assertEqual(answer["memoryGrounding"]["outcome"], "gap")
 
     def test_started_is_not_delivered_and_interrupt_wins(self):
         a = self.ask("a", "聊聊我的学校", "live").json()["answer"]
@@ -195,6 +270,35 @@ class EchoTurnTests(unittest.TestCase):
         a = self.ask("retry", retry=True).json()["answer"]
         self.assertEqual(self.ask("retry", retry=True).json()["answer"], a)
         self.assertEqual(self.model.call_count, 2)
+
+    def test_text_cancel_fences_inflight_and_does_not_replay_or_change_a_delivered_turn(self):
+        entered, release = Event(), Event()
+        def slow(**kwargs):
+            entered.set()
+            release.wait(5)
+            return "不应返回的答复"
+        self.model.side_effect = slow
+        def cancel(turn):
+            return self.post(turn, "/delivery", channel="text", state="cancelled")
+        with ThreadPoolExecutor() as pool:
+            future = pool.submit(self.ask, "a", "旧问题")
+            try:
+                self.assertTrue(entered.wait(3))
+                for _ in range(2):
+                    self.assertEqual(cancel("a").json(), {"state":"cancelled"})
+            finally:
+                release.set()
+            self.assertEqual(future.result().status_code, 409)
+        self.assertEqual(self.post("a", "/status").json()["status"], "superseded")
+        self.assertNotIn("answer", self.ask("a", "旧问题", retry=True).json())
+        self.assertEqual(self.model.call_count, 1)
+        current = self.ask("b").json()["answer"]
+        self.assertNotIn("旧问题", str(self.model.call_args))
+        self.assertEqual(self.deliver("b", current).status_code, 200)
+        self.assertEqual(cancel("b").status_code, 409)
+        self.assertEqual(self.post("b", "/status").json()["delivery"], "displayed")
+        self.ask("c", channel="live")
+        self.assertEqual(cancel("c").status_code, 409)
 
     def test_overlapping_generation_same_turn_and_late_result(self):
         entered, release = Event(), Event()
