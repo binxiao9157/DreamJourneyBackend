@@ -21,7 +21,7 @@ from typing import Any, Iterable, Mapping
 import unicodedata
 
 from .contracts import MemoryKind
-from .fact_scope import birth_place, different_scope, effective_narrative, place_conflict
+from .fact_scope import birth_claims, different_scope, effective_narrative, place_conflict
 from .ontology import (
     OWNER_TRUTH_FACET_NAMES,
     OWNER_TRUTH_SEMANTIC_FACETS,
@@ -38,7 +38,7 @@ PERSON_BIOGRAPHY_PROJECTION_SCHEMA_VERSION = "owner-truth-biography-projection-v
 PERSON_SEMANTIC_CONSOLIDATION_SCHEMA_VERSION = (
     "owner-truth-semantic-consolidation-v1"
 )
-PERSON_MEMORY_MODEL_ALGORITHM_VERSION = "evidence-bound-person-model-v3"
+PERSON_MEMORY_MODEL_ALGORITHM_VERSION = "evidence-bound-person-model-v5"
 
 _WHITESPACE = re.compile(r"\s+")
 _SEMANTIC_TEXT_NOISE = re.compile(r"[^0-9a-z\u3400-\u9fff]+")
@@ -48,10 +48,6 @@ _MAX_SECTION_COUNT = 10
 _MAX_BLOCK_MEMORIES = 3
 
 _SINGLETON_FACT_PATTERNS = (
-    (
-        "identity.birthPlace",
-        re.compile(r"(?:我|本人)?(?:出生于|出生地(?:是|在|为))(?P<value>[^，。；！？]{1,40})"),
-    ),
     (
         "identity.birthDate",
         re.compile(r"(?:我|本人)?(?:生日|出生日期)(?:是|为|在)(?P<value>[^，。；！？]{1,32})"),
@@ -202,6 +198,7 @@ def _normalize_entry(entry: Mapping[str, Any]) -> dict[str, Any]:
         else enrich_memory_payload_v4(kind=kind, payload=content)
     )
     semantic = enriched["semantic"]
+    places = birth_claims(dict(enriched, narrative=semantic["narrative"]))
     narrative, spans = effective_narrative(semantic["narrative"], _MAX_TEXT)
     qualifiers = enriched.get("qualifiers")
     typed_time = qualifiers.get("validTime") if isinstance(qualifiers, Mapping) else None
@@ -222,6 +219,7 @@ def _normalize_entry(entry: Mapping[str, Any]) -> dict[str, Any]:
         "facets": list(semantic["facets"]),
         "title": narrative.rstrip("。！？!?；;")[:72],
         "narrative": narrative,
+        **({"birthPlaceClaims": [list(pair) for pair in places]} if places else {}),
         **({"narrativeSourceRanges": spans} if spans else {}),
         "eventTime": event_time,
         "entities": list(semantic["entities"]),
@@ -329,10 +327,19 @@ def _explicit_claim_subject_key(record: Mapping[str, Any]) -> str | None:
     return explicit or None
 
 
+def _birth_assertions(record):
+    subject = _claim_subject_key(record)
+    claims = record.get("birthPlaceClaims")
+    if claims is None:
+        claims = birth_claims(record)
+    return [(subject if not who else f"{subject}:relation:{who}", "identity.birthPlace", _semantic_text(place))
+            for who, place in claims]
+
+
 def _semantic_assertion(record: Mapping[str, Any]) -> tuple[str, str, str] | None:
     subject = _claim_subject_key(record)
-    if subject != "unknown:unidentified" and (place := birth_place(record)):
-        return subject, "identity.birthPlace", _semantic_text(place)
+    if places := _birth_assertions(record):
+        return places[0]
     fact_type = _semantic_text(record.get("factType"))
     predicate = _semantic_text(record.get("predicate"))
     typed_object = record.get("object")
@@ -413,9 +420,10 @@ def _records_conflict(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool
         return False
     left_assertion = _semantic_assertion(left)
     right_assertion = _semantic_assertion(right)
-    if (left_assertion and right_assertion and left_assertion[:2] == right_assertion[:2]
-            and left_assertion[1] == "identity.birthPlace"):
-        return place_conflict(left_assertion[2], right_assertion[2])
+    if left_assertion and left_assertion[1] == "identity.birthPlace":
+        return any(who == other and place_conflict(place, value)
+                   for who, _, place in _birth_assertions(left)
+                   for other, _, value in _birth_assertions(right))
     if _records_have_disjoint_explicit_time(left, right) or different_scope(left, right, conflict=True):
         return False
     return (
@@ -456,6 +464,8 @@ def _records_equivalent(left: Mapping[str, Any], right: Mapping[str, Any]) -> bo
     # Fuzzy narrative containment (for example "第1道菜" inside "第10道菜")
     # must never collapse two distinct formal facts into one group.
     if left_assertion is not None and right_assertion is not None:
+        if left_assertion[1] == "identity.birthPlace":
+            return _birth_assertions(left) == _birth_assertions(right)
         return left_assertion == right_assertion
 
     if not left_text or not right_text:
@@ -681,10 +691,22 @@ def _semantic_consolidation(
     # Conflict identity deliberately spans different primary kinds and
     # includes unidentified subjects. Check every member, not just a summary.
     claims = defaultdict(list)
+    places = defaultdict(list)
     for right, assertion in enumerate(assertions):
         if assertion is None:
             continue
         record = records[right]
+        if assertion[1] == "identity.birthPlace":
+            # Include conflicts inside one source as well as between sources.
+            for who, slot, place in _birth_assertions(record):
+                key = (record["sensitivity"], record["perspectiveType"], (who, slot))
+                for left, other in places[key]:
+                    if place_conflict(place, other):
+                        a, b = sorted((root(left), root(right)))
+                        conflict_edges.add((a, b))
+                        conflict_union(a, b)
+                places[key].append((right, place))
+            continue
         key = (record["sensitivity"], record["perspectiveType"], assertion[:2])
         for left in claims[key]:
             if assertions[left] == assertion:

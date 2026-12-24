@@ -18179,6 +18179,7 @@ def echo_answer_delivery(request: Request, payload: Dict[str, Any]) -> JSONRespo
     try:
         result = EchoTurn(store, context, payload).deliver(
             payload, first_output_ms=request.headers.get("X-Echo-First-Output-Ms"),
+            speech_end_ms=request.headers.get("X-Echo-Speech-End-To-Playback-Ms"),
             end_reason=request.headers.get("X-Echo-End-Reason"),
         )
     except OwnerTruthEchoConversationContextError as error:
@@ -18256,7 +18257,7 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
     if text_session_context and product_session_id and client_turn_id:
         turn = EchoTurn(store, text_session_context, payload)
         try:
-            cached = turn.begin(query, payload)
+            cached = turn.begin(query, payload, launch_kind=request.headers.get("X-Echo-Launch-Kind"))
         except OwnerTruthEchoConversationContextError as error:
             raise HTTPException(503, detail={"code": "ownerTruthEchoConversationContextUnavailable",
                                              "retryable": True}) from error
@@ -18422,7 +18423,8 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
         answer_text = {
             "stop": "好，我们先不聊这个。",
             "exclude": "这段不再用于后续回响，不会删除已有记忆。",
-            "previous": "我会跳过刚才那句，不会删除已有记忆。",
+            "previous": ("还没找到上一句，请确认要跳过的内容。" if turn and turn.missing_previous
+                         else "我会跳过刚才那句，不会删除已有记忆。"),
             "correct": "我们按这次的更正继续，已有记忆需要你另行确认修改。",
             "clarify": "你指的是哪段内容？删除已有记忆需要你确认。",
         }[instruction]

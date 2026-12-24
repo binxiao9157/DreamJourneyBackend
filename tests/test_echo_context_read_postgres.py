@@ -275,19 +275,78 @@ class EchoContextReadPostgresTests(unittest.TestCase):
         self.assertNotEqual(result["state"], "ready")
         self.assertEqual(result["entries"], [])
 
+    def test_cancel_before_answer_keeps_the_admitted_exclusion_once(self):
+        from app.services.echo_answer_turns import EchoTurn
+        from app.services.owner_truth_echo_conversation_context import OwnerTruthEchoConversationContextService
+
+        history = OwnerTruthEchoConversationContextService(self.store)
+        session = str(uuid4())
+        for question in ("去游泳。", "去南昌。"):
+            history.record_answered_exchange(context=self.context, product_session_id=session,
+                request_id=str(uuid4()), user_text=question, assistant_text="好的。")
+        key = dict(productSessionId=session, clientTurnId=str(uuid4()), deliveryChannel="text")
+        turn = EchoTurn(self.store, self.context, key)
+        self.assertIsNone(turn.begin("上一句别记。", key))
+        for state in ("processing", "superseded", "superseded"):
+            if state == "superseded":
+                turn.deliver(dict(channel="text", state="cancelled"))
+            self.assertEqual(turn.status()["status"], state)
+            current = history.read_recent(context=self.context, product_session_id=session)
+            self.assertEqual(current.revision, 3)
+            self.assertEqual([t["text"] for t in current.prompt_turns], ["去游泳。", "好的。"])
+
+    def test_delayed_first_post_is_fenced_across_transactions_even_after_cancellation(self):
+        from fastapi import HTTPException
+        from app.services.echo_answer_turns import EchoTurn
+        from app.services.owner_truth_echo_conversation_context import OwnerTruthEchoConversationContextService
+
+        history = OwnerTruthEchoConversationContextService(self.store)
+        session = str(uuid4())
+        def begin(name, sequence, previous, query):
+            payload = dict(productSessionId=session, clientTurnId=name, deliveryChannel="text",
+                           clientTurnSequence=sequence, previousTurnId=previous)
+            turn = EchoTurn(self.store, self.context, payload)
+            self.assertIsNone(turn.begin(query, payload))
+            return turn
+
+        history.record_answered_exchange(context=self.context, product_session_id=session,
+            request_id="a", user_text="游泳。", assistant_text="好的。")
+        control = begin("c", 3, "b", "上一句别记。")
+        control.deliver(dict(channel="text", state="cancelled"))
+        with self.assertRaises(HTTPException) as late:
+            begin("b", 2, "a", "南昌。")
+        self.assertEqual(late.exception.status_code, 409)
+        self.assertEqual(control.status()["status"], "superseded")
+        self.assertEqual([t["text"] for t in history.read_recent(
+            context=self.context, product_session_id=session).prompt_turns], ["游泳。", "好的。"])
+        self.assertEqual(begin("d", 4, "c", "继续聊。").status()["status"], "processing")
+
     def test_prior_algorithm_cannot_supply_a_current_context_until_rebuilt(self):
+        maintenance = runpy.run_path(str(Path(__file__).resolve().parents[1] /
+                                        "scripts/rebuild-owner-truth-derived-projections.py"))
+
+        def pending():
+            targets, _ = maintenance["_load_targets"](self.store, limit=1000)
+            return [t for t in targets if t.vault_id == self.context.vault_id]
+
+        self.assertEqual(pending(), [])
         # Build a real immutable checkpoint under the previous version marker.
-        with patch("app.domain.owner_truth.person_memory_model.PERSON_MEMORY_MODEL_ALGORITHM_VERSION",
-                   "evidence-bound-person-model-v2"):
+        prior = "evidence-bound-person-model-v4"
+        with patch("app.domain.owner_truth.person_memory_model.PERSON_MEMORY_MODEL_ALGORITHM_VERSION", prior), \
+             patch("app.services.owner_truth_memory_projection.PERSON_MEMORY_MODEL_ALGORITHM_VERSION", prior):
             self.service.rebuild(context=self.context)
+            with self.uow():
+                self.store.owner_truth_memory_search_document_projection_repository().rebuild(context=self.context)
         for read in (self.service.read_for_selection, self.service.read_for_context,
                      self.service.read_for_citation_check):
             stale = read(context=self.context)
             self.assertNotEqual(stale["state"], "ready")
             self.assertEqual(stale["entries"], [])
+        self.assertEqual(len(pending()), 1)
         self.service.rebuild(context=self.context)
-        with self.uow():
-            self.store.owner_truth_memory_search_document_projection_repository().rebuild(context=self.context)
+        self.assertEqual(len(pending()), 1, "the search checkpoint still refers to the prior projection")
+        maintenance["_rebuild_target"](self.store, pending()[0])
+        self.assertEqual(pending(), [])
         self.assertEqual(self.service.read_for_context(context=self.context)["state"], "ready")
 
     def test_corrupt_persisted_model_fails_closed(self):

@@ -148,7 +148,7 @@ try:
         return dict(checkoutP95ms=p95(waits), configP95ms=p95(samples), requests=len(samples), errors=0)
     baseline = probe()
     with patch.object(main.DeepSeekEchoAnswerProxy,'request_answer',side_effect=answer) as proxy, ThreadPoolExecutor() as pool:
-        first=pool.submit(client.post,'/echo/answers',headers=headers,json=question)
+        first=pool.submit(client.post,'/echo/answers',headers={**headers,'X-Echo-Launch-Kind':'postSave'},json=question)
         try:
             assert entered.wait(4), first.result().text if first.done() else 'model never called'
             start = time.perf_counter()
@@ -183,14 +183,15 @@ try:
         receipt = dict(live, answerId=spoken['answer']['answerId'], channel='live', playbackAttemptId='try-one')
         for state, segments, revision in [('started', [], 1), ('completed', [0], 2), ('completed', [0], 2)]:
             ack = client.post('/echo/answers/delivery',
-                              headers={**headers, 'X-Echo-First-Output-Ms':'123' if state == 'started' else '885'},
+                              headers={**headers, 'X-Echo-First-Output-Ms':'123' if state == 'started' else '885',
+                                       'X-Echo-Speech-End-To-Playback-Ms':'523' if state == 'started' else '980'},
                               json=dict(receipt, state=state, playedSegments=segments))
             assert ack.status_code == 200 and ack.json()['conversationContext']['revision'] == revision, ack.text
         with psycopg.connect(DSN) as c:
-            observations = c.execute("""SELECT kind,outcome,latency_ms FROM dj_admin_contract.echo_observations_v1
+            observations = c.execute("""SELECT kind,outcome,latency_ms,launch_kind,speech_end_ms FROM dj_admin_contract.echo_observations_v1
                                         WHERE vault_id=%s ORDER BY kind""",(owner,)).fetchall()
-            assert observations == [('audio','completed',123),('microphone','listening',100),
-                                    ('text','displayed',None)], observations
+            assert observations == [('audio','completed',123,None,523),('microphone','listening',100,'cold',None),
+                                    ('text','displayed',None,'postSave',None)], observations
         assert not client.post('/echo/answers/status', headers=headers, json=live).json()['shouldPlay']
         entered.clear()
         release.clear()

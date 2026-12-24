@@ -3,7 +3,10 @@ import re
 from dataclasses import dataclass
 
 from app.domain.owner_truth.echo_evidence import declarative_part, review_evidence
-from app.domain.owner_truth.fact_scope import matches_scope, period, preference_change, stage, year_replacement
+from app.domain.owner_truth.fact_scope import (
+    birth_claims, birth_conflict, fact_sentences, matches_scope, period, possessive_subject,
+    preference_change, stage, year_replacement, year_subject,
+)
 
 _INTERNAL = re.compile(
     r'\[confirmed-memory(?:-group)?:|referenceContext\s*["\x27]?\s*[:=]|sha256:|'
@@ -55,7 +58,13 @@ def _fields(question):
 
 def _subject(text):
     text = re.sub(r"^(?:请问|聊聊|说说|你还记得|你记得|告诉我|关于|我想知道|你知道)[，,]?", "", _normalize(text))
+    if _YEAR.search(text) and re.search(r"实际|核对|记错|更正|纠正|^我的?[堂表]?[哥姐弟妹]", text):
+        subject = year_subject(text)
+        return "" if subject == "我" else subject
+    dated = bool(_YEAR.search(text))
     text = re.sub(r"^\d{4}年[，,]?", "", text)
+    if subject := possessive_subject(text, dated=dated):
+        return subject
     if re.match(r"^我的?(?:" + _RELATIVE.pattern + ")", text):
         text = text.removeprefix("我").removeprefix("的")
     match = _PERSON.match(text)
@@ -130,12 +139,19 @@ def independent_fragment(query, body):
     return max(candidates, key=lambda s: relevance(query, s), default="")
 
 
-def relevant_conflict(query, entry):
+def relevant_conflict(query, entry, *, single_version=False):
     if (entry.get("visibility") != "owner" or entry.get("sensitivity") != "standard"
             or entry.get("perspectiveType") not in {"firstPerson", "reported"}
             or entry.get("epistemicStatus") not in {"observed", "recalled", "reported", "uncertain"}):
         return False
     content = entry.get("content") or {}
+    if single_version:
+        # A lone visible version must itself prove the disagreement for the requested person.
+        if "出生" not in query:
+            return False
+        subject = _subject(query)
+        return birth_conflict([(_normalize(who), place) for who, place in birth_claims(content)
+                               if _normalize(who) == subject])
     body = str(next((content[k] for k in ("statement", "event", "summary", "claim", "expression")
                      if content.get(k)), ""))
     return _compatible(query, body) and bool(
@@ -232,8 +248,8 @@ def verify_answer(question, bodies, answer="", *, required=True):
         if correction:
             body = correction["affirmed"]
         change = preference_change(body) if period(question) or _compares_preferences(question) else ()
-        for fact in change or re.findall(r"[^。！？；\n]+[。！？；]?", body):
-            fact = fact.strip()
+        for fact in change or (body[a:b] for a, b in fact_sentences(body)):
+            fact = fact.strip().rstrip("，,")
             if not fact or len(fact) > 320 or declarative_part(fact) != fact or not _compatible(question, fact):
                 continue
             if re.search("以为|假如|如果|说不准|记错|需要本人核对|需要核对原文|这个专业|那个专业", fact):

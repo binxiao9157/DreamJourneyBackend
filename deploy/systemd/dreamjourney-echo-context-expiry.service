@@ -1,5 +1,5 @@
 [Unit]
-Description=Expire one batch of private Echo conversation contexts
+Description=Expire bounded batches of Echo contexts, answer bodies and retry receipts
 Requires=docker.service
 After=docker.service
 

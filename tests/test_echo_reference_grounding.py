@@ -24,6 +24,9 @@ class BusinessBoundaryTests(unittest.TestCase):
     def test_personal_fields_do_not_cross_subject_event_or_period(self):
         from app.services.echo_formal_evidence import verify_answer
         for question, fact in (
+            ("我是哪年毕业的？", "我的同桌实际在2018年毕业。"),
+            ("我是哪年毕业的？", "我的侄子2018年毕业。"),
+            ("我的出生地在哪？", "我的同桌出生在杭州。"),
             ("我的大学同学是谁？", "我在甲大学毕业。"),
             ("我大学毕业后在哪任职？", "我在甲大学毕业。"),
             ("我在哪所大学毕业？", "小王在乙大学毕业。"),
@@ -70,6 +73,35 @@ class BusinessBoundaryTests(unittest.TestCase):
                     self.assertEqual([rows[i] for i in result.indexes], facts[1:])
                     self.assertIn("甲大学", result.text)
                     self.assertNotIn("乙大学", result.text)
+
+    def test_another_persons_corrected_year_is_not_owner_evidence(self):
+        from app.services.echo_formal_evidence import verify_answer
+        for fact in ("我哥实际于2018年毕业。", "实际是张明在2018年毕业。", "我核对后，妹妹实际2018年毕业。",
+                     "2018年，我同桌毕业。", "2018年，我同桌实际毕业。"):
+            for reply in ("", "你在2018年毕业。"):
+                with self.subTest(fact=fact, reply=reply):
+                    result = verify_answer("我是哪年毕业的？", [fact, "我在2015年毕业。"], reply)
+                    self.assertEqual(result.indexes, (1,))
+                    self.assertIn("2015", result.text)
+
+    def test_separate_people_in_a_single_dated_sentence(self):
+        from app.services.echo_formal_evidence import verify_answer
+        for question in ("我几几年毕业？", "我本人哪年毕业？", "我当年哪年毕业？"):
+            self.assertIn("2015", verify_answer(question, ["我在2015年毕业。"]).text)
+        for person in ("我的同桌", "我同桌", "我爱人", "妹妹"):
+            facts = ["我在2015年毕业", person + "实际在2018年毕业"]
+            for order in (facts, facts[::-1]):
+                with self.subTest(order=order):
+                    answer = verify_answer("我是哪年毕业的？", ["，".join(order) + "。"], "你在2018年毕业。")
+                    self.assertIn("2015", answer.text)
+                    self.assertNotIn("2018", answer.text)
+
+    def test_birthplace_excerpt_is_not_another_persons_statement(self):
+        from app.services.echo_formal_evidence import verify_answer
+        for body in ("我出生在江苏省，妹妹出生在浙江省。", "妹妹出生在浙江省，我出生在江苏省。"):
+            result = verify_answer("我的出生地是哪里？", [body], "你出生在浙江省。")
+            self.assertIn("江苏省", result.text)
+            self.assertNotIn("浙江省", result.text)
 
     def test_nonfactual_conversation_does_not_inherit_a_biographical_citation(self):
         from app.services.echo_formal_evidence import verify_answer
@@ -130,6 +162,13 @@ class BusinessBoundaryTests(unittest.TestCase):
         for question in ("我现在喜欢喝咖啡吗？", "父亲现在喜欢吃什么？", "我以前喜欢吃什么？"):
             self.assertFalse(relevant_conflict(question, row))
         self.assertFalse(relevant_conflict("我现在喜欢吃什么？", dict(row, visibility="hidden")))
+        own = "我出生在江苏省。"
+        other = "妹妹出生于浙江省。"
+        for text, expected in ((own, False), (own + other, False), (other + "妹妹出生于江苏省。", False),
+                               (own + "我出生于浙江省。", True)):
+            entry = dict(row, content={"summary": text})
+            self.assertEqual(relevant_conflict("我的出生地是哪里？", entry, single_version=True), expected)
+            self.assertFalse(relevant_conflict("我的出生地是哪里？", dict(entry, visibility="hidden"), single_version=True))
 
     def test_both_paths_use_business_text_not_prompt_json(self):
         from app.services.echo_formal_evidence import verify_answer

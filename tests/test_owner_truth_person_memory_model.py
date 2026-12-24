@@ -86,7 +86,92 @@ class OwnerTruthPersonMemoryModelTests(unittest.TestCase):
         self.assertFalse(person_memory_model._records_conflict(birth, dict(other,claimSubjectId="father")))
         self.assertFalse(person_memory_model._records_conflict(birth, record("我出生于杭州市","bornIn","杭州市")))
 
+    def test_birth_places_only_accept_matching_names_or_explicit_hierarchy(self):
+        def birthplace(label):
+            return dict(claimSubjectId="self", narrative=f"我出生于{label}。")
+        for left, right, conflict in (
+            ("江苏省", "浙江省", True), ("江苏省", "浙江省杭州市", True),
+            ("浙江省", "浙江省杭州市", False), ("浙江省", "浙江", False),
+            ("杭州市", "浙江省杭州市", False), ("山西省", "陕西省", True),
+            ("青海省", "海省", True), ("浙江省杭州市", "浙江省宁波市", True),
+            ("江苏省", "杭州市", True), ("苏州市", "姑苏州市", True),
+        ):
+            for a, b in ((left, right), (right, left)):
+                with self.subTest(a=a, b=b):
+                    self.assertEqual(person_memory_model._records_conflict(birthplace(a), birthplace(b)), conflict)
+
+    def test_birthplace_conflicts_respect_person_and_full_original_even_beyond_excerpt(self):
+        for text, disputed in (
+            ("我出生在江苏省。我出生于浙江省。", True),
+            ("我1990年出生在江苏省，我的出生地是浙江省。", True),
+            ("我出生在江苏省，我也出生于浙江省。", True),
+            ("我出生在江苏省，但我出生于浙江省。", True),
+            ("我出生在江苏省，我没有出生于浙江省。", False),
+            ("我出生在江苏省。" + "天气晴朗。" * 260 + "我的出生地是浙江省。", True),
+            ("我出生于江苏省。妹妹出生于浙江省。", False),
+            ("我出生在江苏省。我的同桌出生于浙江省。", False),
+            ("我出生于浙江省。我出生在浙江省杭州市。", False),
+            ("我出生于浙江省。我的出生地是浙江省。", False),
+        ):
+            with self.subTest(text=text[:24]):
+                entry = _entry(suffix=1, kind="experience", content={"summary": text})
+                model = build_person_memory_model([entry])
+                self.assertEqual(model["semanticConsolidation"]["conflictGroupCount"], int(disputed))
+
+    def test_year_corrections_do_not_move_between_people_or_degree_stages(self):
+        for head, tail in (
+            ("我在2015年毕业。", "我的同桌实际在2018年毕业。"),
+            ("我在2015年毕业。", "我同桌实际在2018年毕业。"),
+            ("我在2015年毕业。", "我爱人实际在2018年毕业。"),
+            ("我在2015年毕业。", "2018年，我同桌实际毕业。"),
+            ("我在2015年毕业。", "我的侄子实际在2018年毕业。"),
+            ("我在2015年毕业。", "我的爱人实际在2018年毕业。"),
+            ("我在2015年毕业。", "妹妹实际在2018年毕业。"),
+            ("我在2015年毕业。", "张明实际在2018年毕业。"),
+            ("我在2015年毕业。", "核对后，我妹妹实际毕业时间是2018年。"),
+            ("我在2015年毕业。", "我核对后，妹妹实际2018年毕业。"),
+            ("我在2015年毕业。", "我记错了，实际是妹妹2018年毕业。"),
+            ("我在2015年毕业。", "实际是张明在2018年毕业。"),
+            ("我在2015年毕业。", "2018年，张明实际毕业。"),
+            ("我在2015年毕业。", "我表哥实际于2018年毕业。"),
+            ("姐姐2015年毕业。", "我实际在2018年毕业。"),
+            ("我2015年本科毕业。", "我实际在2018年硕士毕业。"),
+        ):
+            with self.subTest(tail=tail):
+                text = head + tail
+                entry = _entry(suffix=1, kind="experience", content={"summary": text})
+                model = build_person_memory_model([entry])
+                self.assertEqual(model["semanticConsolidation"]["groups"][0]["narrative"], text)
+                self.assertIn("2015", str(model["biographyProjection"]))
+                self.assertIn("2018", str(model["biographyProjection"]))
+        own = "我2015年本科毕业。我2018年硕士毕业。更正，本科实际是2016年毕业。"
+        revised, spans = person_memory_model.effective_narrative(own, 1200)
+        self.assertIn("我2016年本科毕业", revised)
+        self.assertIn("我2018年硕士毕业", revised)
+        self.assertNotIn("2015", revised)
+        self.assertEqual(revised, "".join(own[a:b] for a,b in spans))
+        siblings = "我2015年毕业。妹妹2018年毕业。我核对后，妹妹实际在2019年毕业。"
+        revised, _ = person_memory_model.effective_narrative(siblings, 1200)
+        self.assertIn("我2015年毕业", revised)
+        self.assertIn("妹妹2019年毕业", revised)
+        self.assertNotIn("2018", revised)
+
+    def test_incremental_projection_rebuilds_prior_year_rules_from_original_evidence(self):
+        entry = _entry(suffix=1, kind="experience", content={"summary": "我在2015年毕业。妹妹实际在2018年毕业。"})
+        prior = build_person_memory_model([entry])
+        prior["algorithmVersion"] = "evidence-bound-person-model-v4"
+        prior["semanticConsolidation"]["groups"][0]["narrative"] = "我在2018年毕业。"
+        result = build_person_memory_model_incremental(previous_model=prior, entries=[entry])
+        self.assertNotEqual(prior["algorithmVersion"], result["algorithmVersion"])
+        self.assertEqual(result["semanticConsolidation"]["groups"][0]["narrative"], entry["content"]["summary"])
+
     def test_correction_preserves_the_event_and_does_not_guess_an_ambiguous_year(self):
+        unrelated = "我2015年搬家。我实际2018年毕业后开始工作。"
+        self.assertEqual(person_memory_model.effective_narrative(unrelated, 1200), (unrelated, []))
+        for source in ("我2015年毕业。我实际2018年毕业后开始工作。",
+                       "我2015年毕业后开始工作。工作时间更正为2018年。"):
+            with self.subTest(source=source):
+                self.assertIn("需要本人核对", person_memory_model.effective_narrative(source, 1200)[0])
         text = "2016年我第一次喜欢吃糖葫芦。核对笔记后，实际是2018年。"
         revised, spans = person_memory_model.effective_narrative(text, 1200)
         self.assertIn("2018年我第一次喜欢吃糖葫芦", revised)

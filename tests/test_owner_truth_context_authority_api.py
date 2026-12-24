@@ -563,6 +563,108 @@ class OwnerTruthContextAuthorityAPITests(unittest.TestCase):
         self.assertNotIn("唱歌", change["text"])
         self.assertEqual(change["citations"], current["citations"])
 
+    def test_province_conflicts_never_choose_a_birthplace_in_either_order(self):
+        for i, places in enumerate((("江苏省", "浙江省"), ("浙江省", "江苏省"))):
+            owner, headers = self._login(f"1380013980{i}")
+            for place in places:
+                self._seed_confirmed_memory(owner, statement=f"我出生于{place}。")
+            self._enable_authenticated_owner_v4(owner)
+            payload = dict(self._payload(owner), query="我的出生地是哪里？", productSessionId=str(uuid4()))
+            with patch.object(main_module.DeepSeekEchoAnswerProxy, "request_answer",
+                              side_effect=TimeoutError()) as provider:
+                response = client.post("/echo/answers", headers=headers, json=payload)
+            self.assertEqual(response.status_code, 200, response.text)
+            answer = response.json()["answer"]
+            self.assertEqual(answer["memoryGrounding"].get("reason"), "ownerReviewRequired")
+            self.assertFalse(answer["citations"])
+            provider.assert_not_called()
+
+    def test_birthplace_conflicts_in_legacy_and_multi_clause_records_block_generation(self):
+        for index, (syntax, grouped) in enumerate((("出生在", False), ("出生于", True), ("出生在", True))):
+            for reverse in (False, True):
+                with self.subTest(syntax=syntax, grouped=grouped, reverse=reverse):
+                    owner, headers = self._login(f"138001396{index}{int(reverse)}")
+                    facts = [f"我{syntax}{place}。" for place in ("江苏省", "浙江省")]
+                    if reverse:
+                        facts.reverse()
+                    for text in (["".join(facts)] if grouped else facts):
+                        self._seed_confirmed_memory(owner, statement=text)
+                    self._enable_authenticated_owner_v4(owner)
+                    with patch.object(main_module.DeepSeekEchoAnswerProxy, "request_answer",
+                                      return_value="你出生在江苏省。") as provider:
+                        for failure in (None, TimeoutError()):
+                            provider.side_effect = failure
+                            payload = dict(self._payload(owner), query="我的出生地是哪里？", productSessionId=str(uuid4()))
+                            response = client.post("/echo/answers", headers=headers, json=payload)
+                            self.assertEqual(response.status_code, 200, response.text)
+                            answer = response.json()["answer"]
+                            self.assertEqual(answer["memoryGrounding"].get("reason"), "ownerReviewRequired")
+                            self.assertFalse(answer["citations"])
+                            provider.assert_not_called()
+
+    def test_possessive_subject_never_overwrites_even_a_correct_model_answer(self):
+        owner, headers = self._login("13800139652")
+        self._seed_confirmed_memory(owner, statement="我在2015年毕业。我的同桌实际在2018年毕业。")
+        self._enable_authenticated_owner_v4(owner)
+        for reply in ("你在2015年毕业。", "你在2018年毕业。", None):
+            with self.subTest(reply=reply):
+                payload = dict(self._payload(owner), query="我是哪年毕业的？", productSessionId=str(uuid4()))
+                with patch.object(main_module.DeepSeekEchoAnswerProxy, "request_answer", return_value=reply,
+                                  side_effect=TimeoutError() if not reply else None) as provider:
+                    response = client.post("/echo/answers", headers=headers, json=payload)
+                self.assertEqual(response.status_code, 200, response.text)
+                answer = response.json()["answer"]
+                self.assertIn("我在2015年毕业", provider.call_args.kwargs["generation_context"])
+                self.assertIn("2015", answer["text"])
+                self.assertNotIn("2018", answer["text"])
+                self.assertEqual(len(answer["citations"]), 1)
+
+    def test_reindexed_birthplace_correction_uses_only_current_versions(self):
+        from app.services.owner_truth_formal_memory import (
+            OwnerTruthFormalMemoryCorrectionCommand, OwnerTruthFormalMemoryQuery, OwnerTruthFormalMemoryService,
+        )
+        owner, headers = self._login("13800139803")
+        for place in ("江苏省", "浙江省"):
+            self._seed_confirmed_memory(owner, statement=f"我出生于{place}。")
+        self._enable_authenticated_owner_v4(owner)
+        context = OwnerTruthCommandContext(vault_id=owner, owner_subject_id=owner, actor_subject_id=owner)
+        service = OwnerTruthFormalMemoryService(main_module.store)
+        memories = service.list(context=context, query=OwnerTruthFormalMemoryQuery()).items
+        item = next(m for m in memories if "江苏省" in m.current_version.content["summary"])
+        old = item.current_version
+        command = OwnerTruthFormalMemoryCorrectionCommand(
+            command_id=f"edit-{uuid4()}", expected_version=old.version_number,
+            expected_content_hash=old.content_hash, expected_content_schema_version=old.content_schema_version,
+            content_schema_version=old.content_schema_version,
+            corrected_content={"summary": "我出生于浙江省。"}, second_confirmation=True,
+        )
+        service.correct(context=context, memory_id=item.memory_id, command=command)
+        OwnerTruthMemoryProjectionService(main_module.store).rebuild(context=context)
+        main_module.store.owner_truth_memory_search_document_projection_repository().rebuild(context=context)
+        payload = dict(self._payload(owner), query="我的出生地是哪里？", productSessionId=str(uuid4()))
+        with patch.object(main_module.DeepSeekEchoAnswerProxy, "request_answer", side_effect=TimeoutError()):
+            response = client.post("/echo/answers", headers=headers, json=payload)
+        answer = response.json()["answer"]
+        self.assertIn("浙江省", answer["text"])
+        self.assertNotIn("江苏省", answer["text"])
+        self.assertTrue(answer["citations"])
+        self.assertNotIn(f"memory-version:{old.version_id}", {c["refId"] for c in answer["citations"]})
+
+    def test_relative_year_never_replaces_owners_graduation(self):
+        owner, headers = self._login("13800139802")
+        self._seed_confirmed_memory(owner, statement="我在2015年毕业。妹妹实际在2018年毕业。")
+        self._enable_authenticated_owner_v4(owner)
+        for failure in (None, TimeoutError()):
+            payload = dict(self._payload(owner), query="我是哪年毕业的？", productSessionId=str(uuid4()))
+            with patch.object(main_module.DeepSeekEchoAnswerProxy, "request_answer",
+                              return_value="你在2018年毕业。", side_effect=failure) as provider:
+                response = client.post("/echo/answers", headers=headers, json=payload)
+            self.assertEqual(response.status_code, 200, response.text)
+            answer = response.json()["answer"]
+            self.assertIn("2015", answer["text"])
+            self.assertNotIn("2018", answer["text"])
+            self.assertIn("2015", provider.call_args.kwargs["generation_context"])
+
     def test_personal_echo_uses_the_corrected_year_for_generation_and_provider_timeout(self):
         owner, headers = self._login("13800139751")
         head = "我于2016年从 A 大学计算机专业毕业。我于2015年搬家。"

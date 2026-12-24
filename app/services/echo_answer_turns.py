@@ -19,6 +19,12 @@ def _deny(code, status=409):
     raise HTTPException(status, detail={"code": code, "retryable": False})
 
 
+def _observed_ms(raw):
+    if raw and len(raw) <= 6 and raw.isascii() and raw.isdecimal() and int(raw) <= 600_000:
+        return int(raw)
+    return None
+
+
 def _id(value):
     if not isinstance(value, str) or not value or len(value) > 128 or any(c.isspace() for c in value):
         _deny("invalidEchoIdentifier", 400)
@@ -45,6 +51,31 @@ def memory_turn(records, lock, key, now):
             records[key] = row
 
 
+def expire_turns(cur, *, limit, apply=True, report=False):
+    """Bound each retention stage independently. Never return question or answer data."""
+    redacted = deleted = 0
+    if apply:
+        cur.execute("""UPDATE owner_truth.echo_answer_turns SET body=NULL, state='expired'
+            WHERE ordinal IN (SELECT ordinal FROM owner_truth.echo_answer_turns
+                WHERE expires_at<=now() AND body IS NOT NULL AND forget_at>now()
+                ORDER BY expires_at,ordinal LIMIT %s FOR UPDATE SKIP LOCKED)""", (limit,))
+        redacted = cur.rowcount
+        cur.execute("""DELETE FROM owner_truth.echo_answer_turns WHERE ordinal IN
+            (SELECT ordinal FROM owner_truth.echo_answer_turns WHERE forget_at<=now() AND expires_at<=now()
+             ORDER BY forget_at,ordinal LIMIT %s FOR UPDATE SKIP LOCKED)""", (limit,))
+        deleted = cur.rowcount
+    if report:
+        cur.execute("""SELECT count(*) FILTER (WHERE forget_at>now()) AS redact,
+                       count(*) FILTER (WHERE forget_at<=now()) AS forget,
+                       coalesce(extract(epoch FROM now()-min(CASE WHEN body IS NULL THEN forget_at
+                                                                 ELSE expires_at END)),0)::bigint AS age
+                       FROM owner_truth.echo_answer_turns
+                       WHERE expires_at<=now() AND (body IS NOT NULL OR forget_at<=now())""")
+        stats = cur.fetchone()
+        return dict(redacted=redacted, deleted=deleted, redactionBacklog=stats["redact"],
+                    forgetBacklog=stats["forget"], oldestExpiredSeconds=stats["age"])
+
+
 @contextmanager
 def postgres_turn(connection, key, now):
     from psycopg.rows import dict_row
@@ -63,13 +94,7 @@ def postgres_turn(connection, key, now):
                    OR (r.coordinates->>'leaseDeadline')::timestamptz <= now()) LIMIT 1""", key[:2]+key[3:4])
         if cur.fetchone():
             _deny("echoSessionClosed")
-        cur.execute("""UPDATE owner_truth.echo_answer_turns SET body=NULL, state='expired'
-            WHERE ordinal IN (SELECT ordinal FROM owner_truth.echo_answer_turns
-                WHERE expires_at<=now() AND body IS NOT NULL ORDER BY expires_at
-                LIMIT 64 FOR UPDATE SKIP LOCKED)""")
-        cur.execute("""DELETE FROM owner_truth.echo_answer_turns WHERE ordinal IN
-            (SELECT ordinal FROM owner_truth.echo_answer_turns WHERE forget_at<=now()
-             ORDER BY forget_at LIMIT 64 FOR UPDATE SKIP LOCKED)""")
+        expire_turns(cur, limit=64)
         cur.execute("""SELECT * FROM owner_truth.echo_answer_turns
             WHERE vault_id=%s AND owner_subject_id=%s AND persona_scope=%s AND product_session_id=%s
             ORDER BY ordinal DESC LIMIT 1 FOR UPDATE""", key[:-1])
@@ -112,6 +137,7 @@ class EchoTurn:
         self.attempt = uuid4().hex
         self.evidence = ()
         self.parent_query = None
+        self.missing_previous = False
         self.context_gap = False
         self.asked = ()
 
@@ -178,20 +204,31 @@ class EchoTurn:
                     user_text=body.get("combined", body["query"]),
                     assistant_text=answer["text"] if body["delivery"] in ("displayed", "completed") else "",
                     evidence=tuple(body["evidence"]), expected_revision=answer["conversationContext"]["revision"],
-                    reset=body.get("contextGap", False))
+                    reset=body.get("contextGap", False), previous_turn_id=body.get("previousTurnId"))
             body["summary"] = snapshot.public_summary(source="server")
             return True
         except OwnerTruthEchoConversationContextError:
             body["summary"] = dict(answer["conversationContext"], source="serverUnavailable")
             return False
 
-    def begin(self, query, payload):
+    def begin(self, query, payload, *, launch_kind=None):
         from app.domain.owner_truth.echo_exclusions import owner_instruction
         channel = payload.get("deliveryChannel", "text")
         if channel not in ("text", "live"):
             _deny("invalidDeliveryChannel", 400)
         parent = _id(payload["replacesTurnId"]) if "replacesTurnId" in payload else None
-        digest = sha256(json.dumps([query, channel, parent], ensure_ascii=False).encode()).hexdigest()
+        sequence = payload.get("clientTurnSequence")
+        predecessor = _id(payload["previousTurnId"]) if "previousTurnId" in payload else None
+        identity = [query, channel, parent]
+        if "clientTurnSequence" in payload:
+            if (type(sequence) is not int or not 1 <= sequence <= 2**53 - 1
+                    or (sequence == 1) != (predecessor is None) or predecessor == self.turn
+                    or (parent is not None and parent != predecessor)):
+                _deny("invalidEchoTurnOrder", 400)
+            identity.extend((sequence, predecessor))
+        elif predecessor is not None:
+            _deny("invalidEchoTurnOrder", 400)
+        digest = sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
         with self.locked() as (row, last, epoch, now):
             if row:
                 if row["request_hash"] != digest:
@@ -203,18 +240,39 @@ class EchoTurn:
             else:
                 if last and (last["expires_at"] <= now or last["authority_epoch"] != epoch):
                     _deny("echoSessionExpired")
-                if parent and last.get("client_turn_id") != parent:
-                    _deny("echoReplacementChanged")
                 previous = last.get("body") or {}
+                latest = previous.get("clientTurnSequence")
+                # Admission order alone cannot distinguish a new question from a delayed first POST.
+                if latest is not None:
+                    if sequence is None or sequence <= latest:
+                        _deny("echoTurnSuperseded")
+                    if (sequence == latest + 1) != (predecessor == last["client_turn_id"]):
+                        _deny("echoPredecessorChanged")
                 instruction = owner_instruction(query)[0]
+                if parent and last.get("client_turn_id") != parent and not (instruction and predecessor == parent):
+                    _deny("echoReplacementChanged")
                 body = dict(query=query, channel=channel,
                             barrier=self.turn if instruction else previous.get("barrier"))
+                if channel == "text" and launch_kind in ("cold", "postSave", "reentry"):
+                    body["launchKind"] = launch_kind
+                if sequence is not None:
+                    body["clientTurnSequence"] = sequence
+                if instruction in ("previous", "correct"):
+                    # Legacy sessions may have history predating the turn ledger.
+                    if sequence is not None:
+                        # None permits legacy position-based lookup. An empty ID matches no turn.
+                        body["previousTurnId"] = predecessor or ""
+                    elif last:
+                        body["previousTurnId"] = last["client_turn_id"]
                 if previous.get("contextGap") and not previous.get("summary"):
                     body["contextGap"] = True
                 if (previous.get("summary") or {}).get("source") == "serverUnavailable":
-                    # Repair only the immediate predecessor, never an old topic.
-                    body["contextGap"] = bool(instruction or
-                        invalid_evidence(self.store, self.context, previous["evidence"]) or not self._sync(last))
+                    if body.get("previousTurnId") == last["client_turn_id"]:
+                        # A failed write for the withdrawn turn needs neither replay nor a history reset.
+                        body["contextGap"] = previous.get("contextGap", False)
+                    else:
+                        body["contextGap"] = bool(instruction in ("stop", "clarify") or
+                            invalid_evidence(self.store, self.context, previous["evidence"]) or not self._sync(last))
                 # The prompt covers only three exchanges. Carry no extra text
                 # across that boundary, only the last five delivered questions.
                 if (not instruction and not body.get("contextGap") and previous.get("asked")
@@ -228,7 +286,7 @@ class EchoTurn:
                     if len(query) > 2000:
                         _deny("echoSupplementTooLong", 400)
                     body["combined"] = query
-                elif (not parent and previous and not body.get("contextGap")
+                elif (previous and not body.get("contextGap")
                       and previous.get("delivery") in (None, "started")
                       and not invalid_evidence(self.store, self.context, previous.get("evidence", ()))):
                     # Admitting the next turn closes the previous delivery window.
@@ -237,9 +295,17 @@ class EchoTurn:
                         context=self.context, product_session_id=self.session,
                         request_id=last["client_turn_id"],
                         user_text=previous.get("combined", previous["query"]), assistant_text="")
+                if instruction:
+                    # The owner's edit takes effect on admission, not on delivery of
+                    # our acknowledgement. Receipt and recovery reuse this request ID.
+                    self.store.owner_truth_echo_conversation_context_repository().append_exchange(
+                        context=self.context, product_session_id=self.session, request_id=self.turn,
+                        user_text=query, assistant_text="", reset=body.pop("contextGap", False),
+                        previous_turn_id=body.get("previousTurnId"))
                 row.update(client_turn_id=self.turn, request_hash=digest, authority_epoch=epoch,
                            expires_at=now + timedelta(hours=24), body=body)
             self.parent_query = body.get("parent")
+            self.missing_previous = body.get("previousTurnId") == ""
             self.context_gap = body.get("contextGap", False)
             self.asked = tuple(body.get("asked", ()))
             row["state"] = "processing"
@@ -266,7 +332,7 @@ class EchoTurn:
             row["body"].update(answer=answer, evidence=list(self.evidence))
             return dict(status="answered", shouldPlay=row["body"]["channel"] == "live", answer=answer)
 
-    def deliver(self, payload, *, first_output_ms=None, end_reason=None):
+    def deliver(self, payload, *, first_output_ms=None, speech_end_ms=None, end_reason=None):
         if set(payload) - {"userId","personaScope","digitalHumanId","productSessionId","clientTurnId",
                            "channel","answerId","state","playbackAttemptId","playedSegments"}:
             _deny("invalidEchoReceipt", 400)
@@ -285,6 +351,8 @@ class EchoTurn:
                     _deny("echoDeliveryMismatch")
                 # Keep only the deduplication fence, not an undisplayed answer.
                 row.update(state="superseded", body=dict(channel="text", delivery=state,
+                           launchKind=body.get("launchKind"),
+                           clientTurnSequence=body.get("clientTurnSequence"),
                            barrier=body.get("barrier"), contextGap=body.get("contextGap", False)))
                 return dict(state=state)
         attempt = None
@@ -317,10 +385,13 @@ class EchoTurn:
                     or (segments and type(segments[0]) is not int)):
                 _deny("invalidEchoSegments", 400)
             # Metrics cannot change the receipt, nor can a retry replace a first observation.
-            if (existing is None and state in ("displayed", "started")
-                    and first_output_ms and first_output_ms.isascii() and first_output_ms.isdecimal()
-                    and len(first_output_ms) <= 6 and int(first_output_ms) <= 600_000):
-                body["firstOutputMs"] = int(first_output_ms)
+            if existing is None and state in ("displayed", "started"):
+                first = _observed_ms(first_output_ms)
+                speech = _observed_ms(speech_end_ms)
+                if first is not None:
+                    body["firstOutputMs"] = first
+                    if state == "started" and speech is not None and speech >= first:
+                        body["speechEndToPlaybackMs"] = speech
             if state in ("notStarted", "interrupted") and end_reason in (
                     "stopped", "interrupted", "failed", "timeout", "unknown"):
                 body["endReason"] = end_reason

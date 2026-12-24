@@ -20,6 +20,7 @@ from typing import Any, Mapping, Protocol, Sequence
 
 from app.domain.owner_truth.source_commands import OwnerTruthCommandContext
 from app.domain.owner_truth.echo_exclusions import owner_instruction
+from app.domain.owner_truth.fact_scope import effective_narrative, fact_sentences, stage, year_subject
 from app.services.echo_formal_evidence import internal_text
 
 
@@ -137,9 +138,20 @@ def _turn_text(value: Any, *, field: str, role: str) -> str:
         return normalized
     # Never leave an obsolete year in the prompt when the actual correction
     # lies past the excerpt. Keep only an unambiguous event and its correction.
-    corrections = re.findall(r"(?:更正|纠正|实际|应该)(?:为|是)?\s*((?:19|20)\d{2}\s*年)", normalized)
+    corrections = re.findall(r"(?:更正|纠正|实际|应该)[为是在于]?\s*((?:19|20)\d{2}\s*年)", normalized)
     subject_changes = re.findall(r"不是我[，, ]*是(?:我(?:的)?)?(父亲|母亲|爸爸|妈妈|丈夫|妻子|哥哥|姐姐|儿子|女儿)", normalized)
     if role == "user" and (corrections or subject_changes):
+        # A year-only cue would silently make someone else's correction the speaker's.
+        if not subject_changes:
+            dated = [normalized[a:b] for a, b in fact_sentences(normalized)
+                     if re.search(r"(?:19|20)\d{2}\s*年", normalized[a:b])]
+            subjects = {year_subject(part) for part in dated} - {""}
+            degrees = {stage(part) for part in dated} - {""}
+            if subjects - {"我"} or len(degrees) > 1:
+                source = "".join(dated)
+                if len(source) <= limit:
+                    return effective_narrative(source, limit)[0]
+                return "这段讲述的更正范围需要本人核对。"
         events = set(re.findall(r"毕业|入学|出生|结婚|工作|退休|搬家", normalized))
         if len(events) > 1:
             return "这段讲述有多个事件，更正范围需要本人核对。"
@@ -239,6 +251,7 @@ class OwnerTruthEchoConversationContextRepository(Protocol):
         evidence: tuple[dict, ...] = (),
         expected_revision: int | None = None,
         reset: bool = False,
+        previous_turn_id: str | None = None,
     ) -> OwnerTruthEchoConversationContextSnapshot:
         ...
 
@@ -300,11 +313,12 @@ def _normalize_persisted_turns(value: Any) -> tuple[OwnerTruthEchoConversationTu
     return _bounded_turns(turns)
 
 
-def _merge_exchange(existing, user, assistant, original, evidence):
+def _merge_exchange(existing, user, assistant, original, evidence, previous_turn_id):
     action, allowed = owner_instruction(original)
     if action:
         if action in {"previous", "correct"}:
-            last = next((turn for turn in reversed(existing) if turn.role == "user"), None)
+            last = next((turn for turn in reversed(existing) if turn.role == "user"
+                         and (previous_turn_id is None or turn.request_id == previous_turn_id)), None)
             if last and last.exclusion != "hidden":
                 existing = tuple(turn for turn in existing if turn.request_id != last.request_id)
                 existing += (replace(last, text="[withheld]", exclusion="hidden", evidence=()),)
@@ -446,6 +460,7 @@ class InMemoryOwnerTruthEchoConversationContextRepository:
         evidence: tuple[dict, ...] = (),
         expected_revision: int | None = None,
         reset: bool = False,
+        previous_turn_id: str | None = None,
     ) -> OwnerTruthEchoConversationContextSnapshot:
         _assert_owner_context(context)
         product_session_id = _nonblank(
@@ -477,7 +492,8 @@ class InMemoryOwnerTruthEchoConversationContextRepository:
                 )
             if expected_revision is not None and existing.revision != expected_revision:
                 raise OwnerTruthEchoConversationContextError("context revision changed")
-            turns = _merge_exchange(() if reset else existing.turns, user_turn, assistant_turn, user_text, evidence)
+            turns = _merge_exchange(() if reset else existing.turns, user_turn, assistant_turn,
+                                    user_text, evidence, previous_turn_id)
             revision = existing.revision + 1
             self._records[key] = {
                 "turns": [item.persistence_contract() for item in turns],
@@ -517,6 +533,7 @@ class PostgresOwnerTruthEchoConversationContextRepository:
             raise OwnerTruthEchoConversationContextError("context write unavailable") from error
 
     def expire_batch(self, *, apply=False, limit=200):
+        from app.services.echo_answer_turns import expire_turns
         if type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError("invalid cleanup batch size")
         with self._cursor() as cur:
@@ -536,7 +553,9 @@ class PostgresOwnerTruthEchoConversationContextRepository:
                            coalesce(extract(epoch FROM now()-min(expires_at)), 0)::bigint AS age
                            FROM owner_truth.echo_conversation_contexts WHERE expires_at <= now()""")
             stats = cur.fetchone()
-            return dict(deleted=deleted, backlog=stats["backlog"], oldestExpiredSeconds=stats["age"])
+            turns = expire_turns(cur, limit=limit, apply=apply, report=True)
+            return dict(deleted=deleted, backlog=stats["backlog"], oldestExpiredSeconds=stats["age"],
+                        turns=turns)
 
     def read(
         self,
@@ -591,6 +610,7 @@ class PostgresOwnerTruthEchoConversationContextRepository:
         evidence: tuple[dict, ...] = (),
         expected_revision: int | None = None,
         reset: bool = False,
+        previous_turn_id: str | None = None,
     ) -> OwnerTruthEchoConversationContextSnapshot:
         _assert_owner_context(context)
         product_session_id = _nonblank(
@@ -645,7 +665,7 @@ class PostgresOwnerTruthEchoConversationContextRepository:
                 )
             if expected_revision is not None and (int(row["revision"]) if row else 0) != expected_revision:
                 raise OwnerTruthEchoConversationContextError("context revision changed")
-            turns = _merge_exchange(() if reset else existing, *new_turns, user_text, evidence)
+            turns = _merge_exchange(() if reset else existing, *new_turns, user_text, evidence, previous_turn_id)
             revision = 1 if row is None else int(row["revision"]) + 1
             payload = [item.persistence_contract() for item in turns]
             if row is None:

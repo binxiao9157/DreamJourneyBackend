@@ -23,6 +23,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from app.core.config import Settings
+from app.domain.owner_truth.person_memory_model import PERSON_MEMORY_MODEL_ALGORITHM_VERSION
 from app.domain.owner_truth.source_commands import OwnerTruthCommandContext
 from app.services.owner_truth_memory_projection import OwnerTruthMemoryProjectionService
 from app.services.owner_truth_memory_search_projection import (
@@ -119,14 +120,23 @@ def _load_targets(store: PostgresStore, *, limit: int) -> tuple[tuple[Projection
                 vault.vault_id,
                 vault.owner_subject_id,
                 vault.authority_epoch,
-                COALESCE(memory_checkpoint.state, 'missing') AS memory_state,
-                COALESCE(search_checkpoint.state, 'missing') AS search_state
+                CASE WHEN memory_checkpoint.state = 'ready' AND person_model.vault_id IS NULL
+                     THEN 'stale' ELSE COALESCE(memory_checkpoint.state, 'missing') END AS memory_state,
+                CASE WHEN search_checkpoint.state = 'ready' AND search_checkpoint.source_projection_checkpoint
+                               IS DISTINCT FROM memory_checkpoint.projection_hash
+                     THEN 'stale' ELSE COALESCE(search_checkpoint.state, 'missing') END AS search_state
             FROM owner_truth.vaults AS vault
             LEFT JOIN owner_truth.memory_revisions AS memory_revision
               ON memory_revision.vault_id = vault.vault_id
             LEFT JOIN owner_truth.memory_projection_checkpoints AS memory_checkpoint
               ON memory_checkpoint.vault_id = vault.vault_id
              AND memory_checkpoint.authority_epoch = vault.authority_epoch
+            LEFT JOIN owner_truth.person_memory_projection_versions AS person_model
+              ON person_model.vault_id = vault.vault_id
+             AND person_model.authority_epoch = vault.authority_epoch
+             AND person_model.is_current
+             AND person_model.projection_hash = memory_checkpoint.projection_hash
+             AND person_model.payload->>'algorithmVersion' = %s
             LEFT JOIN owner_truth.search_document_checkpoints AS search_checkpoint
               ON search_checkpoint.vault_id = vault.vault_id
              AND search_checkpoint.authority_epoch = vault.authority_epoch
@@ -144,7 +154,9 @@ def _load_targets(store: PostgresStore, *, limit: int) -> tuple[tuple[Projection
                     memory_revision.revision IS NULL
                  OR memory_checkpoint.state IS DISTINCT FROM 'ready'
                  OR memory_checkpoint.memory_revision IS DISTINCT FROM memory_revision.revision
+                 OR person_model.vault_id IS NULL
                  OR search_checkpoint.state IS DISTINCT FROM 'ready'
+                 OR search_checkpoint.source_projection_checkpoint IS DISTINCT FROM memory_checkpoint.projection_hash
               )
         ), counted AS (
             SELECT eligible.*, COUNT(*) OVER () AS total_count
@@ -155,7 +167,7 @@ def _load_targets(store: PostgresStore, *, limit: int) -> tuple[tuple[Projection
         ORDER BY vault_id, authority_epoch
         LIMIT %s
         """,
-        (limit,),
+        (PERSON_MEMORY_MODEL_ALGORITHM_VERSION, limit),
     )
     targets = tuple(
         ProjectionTarget(

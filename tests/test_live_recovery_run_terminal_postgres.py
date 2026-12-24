@@ -4,6 +4,7 @@ Set TEST_LIVE_RECOVERY_DSN to that disposable local database. No production DSN.
 Controlled fault fixtures are rolled back or restored; no model is invoked here.
 """
 import os
+from pathlib import Path
 from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -195,6 +196,59 @@ class RecoveryRunTerminalPostgresTests(unittest.TestCase):
                     other.rollback()
                     other.execute("DELETE FROM owner_truth.echo_conversation_contexts WHERE product_session_id='renew'")
 
+    def test_expiry_removes_turn_bodies_without_requests_before_forgetting_digests(self):
+        from app.services.owner_truth_echo_conversation_context import PostgresOwnerTruthEchoConversationContextRepository
+        with lane() as (conn, _, run, _, _), psycopg.connect(os.environ["TEST_LIVE_RECOVERY_DSN"]) as other:
+            repo = PostgresOwnerTruthEchoConversationContextRepository(conn)
+            session = str(uuid4())
+            # Smoke data can age during a long run. Exclude it inside this rollback-only fixture.
+            conn.execute("""UPDATE owner_truth.echo_answer_turns SET expires_at=now()+interval '1 day'
+                            WHERE expires_at<=now()""")
+            def insert(db, turn, days):
+                db.execute("""INSERT INTO owner_truth.echo_answer_turns
+                    (vault_id,owner_subject_id,persona_scope,product_session_id,client_turn_id,
+                     request_hash,authority_epoch,state,body,expires_at,forget_at)
+                    VALUES (%s,%s,'personal',%s,%s,'digest',%s,'answered',%s,
+                        now() + %s * interval '1 day',now() + %s * interval '1 day')""",
+                    (run['vault_id'],run['owner_subject_id'],session,turn,run['authority_epoch'],
+                     Jsonb(dict(query='PRIVATE')),days,days+6))
+            def rows():
+                return {r['client_turn_id']: (r['body'],r['state'],r['request_hash']) for r in conn.execute(
+                    "SELECT * FROM owner_truth.echo_answer_turns WHERE product_session_id=%s",(session,))}
+            for name, days in [('active',1),('due',0),('older',-2),('forget',-7),('forget2',-8)]:
+                insert(conn,name,days)
+            insert(other,'locked',-4)
+            other.commit()
+            try:
+                other.execute("SELECT ordinal FROM owner_truth.echo_answer_turns WHERE product_session_id=%s FOR UPDATE",(session,))
+                original = rows()
+                preview = repo.expire_batch()['turns']
+                self.assertEqual((preview['redactionBacklog'],preview['forgetBacklog']),(3,2))
+                self.assertNotIn('PRIVATE',str(preview))
+                self.assertEqual(original,rows())
+                with self.assertRaisesRegex(RuntimeError,'rollback'):
+                    with conn.transaction():
+                        repo.expire_batch(apply=True)
+                        raise RuntimeError('rollback')
+                self.assertEqual(original,rows())
+                for remaining in (1,0):
+                    batch = repo.expire_batch(apply=True,limit=1)['turns']
+                    self.assertEqual((batch['redacted'],batch['deleted']),(1,1))
+                    self.assertEqual((batch['redactionBacklog'],batch['forgetBacklog']),(remaining+1,remaining))
+                self.assertEqual(rows()['locked'],original['locked'])
+                other.rollback()
+                with conn.transaction(force_rollback=True):
+                    self.assertEqual(repo.expire_batch(apply=True)['turns']['redacted'],1)
+                    again = repo.expire_batch(apply=True)['turns']
+                    self.assertEqual((again['redacted'],again['deleted'],again['redactionBacklog']),(0,0,0))
+                    self.assertEqual(rows(),dict(active=original['active'],**{
+                        key:(None,'expired','digest') for key in ('due','older','locked')}))
+            finally:
+                conn.rollback()
+                other.rollback()
+                other.execute("DELETE FROM owner_truth.echo_answer_turns WHERE product_session_id=%s",(session,))
+                other.commit()
+
     def test_close_and_restarted_scan_keep_lease_cutoff_and_no_change_gap(self):
         for scan_first in (False, True):
             with self.subTest(scan_first=scan_first), lane() as (conn, repo, run, snap, args):
@@ -225,6 +279,12 @@ class RecoveryRunTerminalPostgresTests(unittest.TestCase):
                 self.assertEqual(current["publication"]["state"], "noChange")
                 self.assertEqual(current["publication"]["completeness"], "partial")
                 self.assertTrue(current["publication"]["isPartial"])
+                # Install within the fixture transaction so the actual deployment view is checked too.
+                contract = (Path(__file__).resolve().parents[1]/'deploy/admin-observer-v1.sql').read_text()
+                conn.execute(contract.split('BEGIN;',1)[1].rsplit('COMMIT;',1)[0])
+                observed = conn.execute("""SELECT session_publication FROM dj_admin_contract.sessions_v1
+                                           WHERE id=%s""",('session:'+sid,)).fetchone()['session_publication']
+                self.assertEqual((observed['state'],observed['completeness']),('noChange','partial'))
                 repo.apply(**scope, generation=1, action="close", payload={"finalSequence": 2}, now=now)
                 repo.scan(now=now + timedelta(seconds=2))
                 self.assertEqual(repo.read(**scope)["snapshotRevision"], current["snapshotRevision"])

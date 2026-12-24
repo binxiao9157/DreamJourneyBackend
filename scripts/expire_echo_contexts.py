@@ -1,4 +1,4 @@
-"""Preview expired Echo context counts, or remove one bounded batch on explicit opt-in."""
+"""Preview or expire bounded batches of Echo contexts, answer bodies and retry receipts."""
 import argparse
 import json
 import os

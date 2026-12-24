@@ -182,6 +182,37 @@ class OwnerTruthMemoryChangeSetTests(unittest.TestCase):
         self.assertEqual(result.operation.target_memory_version_id, current.memory_version_id)
         self.assertEqual(result.operation.added_evidence_count, 1)
 
+    def test_birthplace_dispute_requires_the_same_person_and_incompatible_places(self):
+        def content(place, subject, statement=None):
+            return enrich_memory_payload_v5(
+                kind=MemoryKind.KNOWLEDGE,
+                payload={"statement": statement or f"出生于{place}。", "predicate": "bornIn", "object": {"label": place}},
+                provenance={"mode": "selfReport"}, memory_subject_id=subject, claim_subject_id=subject,
+            )
+
+        current = self._current(content=content("浙江省", "person-owner"), source_id=str(uuid4()))
+        for place, subject, expected in (
+            ("江苏省", "person-owner", True), ("江苏省", "person-father", False),
+            ("浙江省杭州市", "person-owner", False),
+        ):
+            with self.subTest(place=place, subject=subject):
+                result = build_memory_changeset(
+                    candidate=self._candidate(content=content(place, subject)),
+                    current_memories=(current,), base_memory_revision=5,
+                )
+                self.assertEqual(result.operation.kind == OwnerTruthMemoryChangeOperationKind.DISPUTE, expected)
+
+        # The typed label may match the current version while the second clause contradicts it.
+        for who, conflict in (("我", True), ("妹妹", False)):
+            draft = content("浙江省", "person-owner", f"我出生于浙江省。{who}出生在江苏省。")
+            result = build_memory_changeset(
+                candidate=self._candidate(content=draft), current_memories=(current,), base_memory_revision=5,
+            )
+            self.assertEqual(result.operation.kind == OwnerTruthMemoryChangeOperationKind.DISPUTE, conflict)
+            if conflict:
+                self.assertEqual(result.operation.reason, "conflictingBirthPlaces")
+                self.assertEqual(result.operation.changed_fields, ("statement",))
+
     def test_same_scope_opposite_polarity_is_a_dispute(self) -> None:
         current = self._current(content=self._content(), source_id=str(uuid4()))
         candidate = self._candidate(

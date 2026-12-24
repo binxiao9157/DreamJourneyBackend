@@ -30,12 +30,30 @@ class EchoTurnTests(unittest.TestCase):
         return self.post(turn, "/delivery", answerId=answer["answerId"],
             **{"channel":"text", "state":"displayed", **fields})
 
+    def test_text_launch_classification_is_optional_immutable_and_not_part_of_identity(self):
+        repo = self.store.owner_truth_echo_conversation_context_repository()
+        def ask(turn, kind, channel="text"):
+            response = self.client.post("/echo/answers", headers={"X-Echo-Launch-Kind":kind},
+                json=dict(self.scope, clientTurnId=turn, query="说个故事", deliveryChannel=channel))
+            self.assertEqual(response.status_code, 200)
+            return next(reversed(repo._answer_turns.values()))["body"]
+        self.assertEqual(ask("a","cold")["launchKind"],"cold")
+        self.assertEqual(ask("a","reentry")["launchKind"],"cold")
+        self.assertEqual(self.post("a","/delivery",channel="text",state="cancelled").status_code,200)
+        self.assertEqual(next(reversed(repo._answer_turns.values()))["body"]["launchKind"],"cold")
+        self.assertEqual(ask("b","postSave")["launchKind"],"postSave")
+        self.assertEqual(ask("c","reentry")["launchKind"],"reentry")
+        self.assertNotIn("launchKind",ask("d","private-label"))
+        self.assertNotIn("launchKind",ask("e","cold","live"))
+
     def test_delivery_observation_is_optional_first_output_is_once_and_cannot_be_invented(self):
         repo = self.store.owner_truth_echo_conversation_context_repository()
         def row():
             return next(reversed(repo._answer_turns.values()))["body"]
-        def report(turn, answer, state, ms=None, reason=None):
+        def report(turn, answer, state, ms=None, reason=None, speech=None):
             headers = {}
+            if speech is not None:
+                headers["X-Echo-Speech-End-To-Playback-Ms"] = str(speech)
             if ms is not None:
                 headers["X-Echo-First-Output-Ms"] = str(ms)
             if reason:
@@ -48,11 +66,17 @@ class EchoTurnTests(unittest.TestCase):
 
         live = self.ask("a", channel="live").json()["answer"]
         self.assertNotIn("firstOutputMs", row())
-        self.assertEqual(report("a", live, "started", 815).status_code, 200)
-        report("a", live, "started", 999)
+        self.assertEqual(report("a", live, "started", 815, speech=1215).status_code, 200)
+        report("a", live, "started", 999, speech=1900)
         self.assertEqual(report("a", live, "notStarted", 321).status_code, 409)
         report("a", live, "completed", 2250)
         self.assertEqual((row()["firstOutputMs"], row()["delivery"]), (815, "completed"))
+        self.assertEqual(row()["speechEndToPlaybackMs"],1215)
+        for i, value in enumerate([None,"invalid","-1","600001","9"*50,"301"]):
+            turn = "missing" + str(i)
+            ans = self.ask(turn, channel="live").json()["answer"]
+            self.assertEqual(report(turn, ans, "started", 302, speech=value).status_code,200)
+            self.assertNotIn("speechEndToPlaybackMs",row())
         for state, reason in [("notStarted","timeout"), ("interrupted","stopped"),
                               ("interrupted","interrupted"), ("interrupted","failed")]:
             a = self.ask(reason, channel="live").json()["answer"]
@@ -64,7 +88,8 @@ class EchoTurnTests(unittest.TestCase):
         for i, ms in enumerate([None, "", "-1", "1.0", "600001", "9"*50, "125"]):
             turn = "text" + str(i)
             a = self.ask(turn).json()["answer"]
-            self.assertEqual(report(turn, a, "displayed", ms, "synthetic-secret").status_code, 200)
+            self.assertEqual(report(turn, a, "displayed", ms, "synthetic-secret", speech=720).status_code, 200)
+            self.assertNotIn("speechEndToPlaybackMs",row())
             self.assertEqual(row().get("firstOutputMs"), 125 if ms == "125" else None)
             self.assertNotIn("synthetic-secret", str(row()))
 
@@ -332,6 +357,150 @@ class EchoTurnTests(unittest.TestCase):
         self.assertEqual(self.model.call_count, 1)
         a = self.ask("retry", retry=True).json()["answer"]
         self.assertEqual(self.ask("retry", retry=True).json()["answer"], a)
+        self.assertEqual(self.model.call_count, 2)
+
+    def test_ordered_exclusion_only_applies_to_its_own_predecessor(self):
+        from app.domain.owner_truth.echo_exclusions import usable_turns
+        texts = ["我喜欢游泳。", "我上周去了南昌。", "上一句别记。"]
+        captured = [dict(role="user", text=text, index=i) for i, text in enumerate(texts, 1)]
+        expected = [t["text"] for t in usable_turns(captured, for_memory=True)]
+        self.assertEqual(expected, texts[:1])
+        for mode in ("late", "cancelled", "pending", "displayed", "lateLive", "writeFailure"):
+            with self.subTest(mode=mode):
+                self.scope["productSessionId"] = mode
+                a = self.ask("a", texts[0], clientTurnSequence=1).json()["answer"]
+                self.deliver("a", a)
+                b = dict(clientTurnSequence=2, previousTurnId="a")
+                if mode.startswith("late"):
+                    self.assertEqual(self.post("b", "/status").status_code, 404)
+                else:
+                    answer = self.ask("b", texts[1], **b).json()["answer"]
+                    if mode == "cancelled":
+                        self.assertEqual(self.post("b", "/delivery", channel="text", state="cancelled").status_code, 200)
+                    elif mode == "displayed":
+                        self.deliver("b", answer)
+                    elif mode == "writeFailure":
+                        repo = self.store.owner_truth_echo_conversation_context_repository()
+                        with patch.object(repo, "append_exchange", side_effect=main.OwnerTruthEchoConversationContextError()):
+                            receipt = self.deliver("b", answer).json()
+                            self.assertEqual(receipt["conversationContext"]["source"], "serverUnavailable")
+                c = dict(clientTurnSequence=3, previousTurnId="b")
+                if mode == "lateLive":
+                    c.update(channel="live", replacesTurnId="b")
+                result = self.ask("c", texts[2], **c)
+                self.assertEqual(result.status_code, 200, result.text)
+                if mode.startswith("late"):
+                    count = self.model.call_count
+                    self.assertEqual(self.ask("b", texts[1], **b).status_code, 409)
+                    self.assertEqual(self.model.call_count, count)
+                if mode == "lateLive":
+                    self.deliver("c", result.json()["answer"], channel="live", state="notStarted", playbackAttemptId="p")
+                else:
+                    self.deliver("c", result.json()["answer"])
+                self.ask("d", "我们继续聊天吧。", clientTurnSequence=4, previousTurnId="c")
+                history = self.model.call_args.kwargs["recent_turns"]
+                self.assertEqual([t["text"] for t in history if t["role"] == "user"], expected)
+
+    def test_late_live_turn_does_not_block_a_newer_stop_or_reintroduce_the_old_topic(self):
+        self.deliver("a", self.ask("a", "游泳。", clientTurnSequence=1).json()["answer"])
+        stop = self.ask("c", "换个话题。", "live", clientTurnSequence=3, previousTurnId="b", replacesTurnId="b")
+        self.assertEqual(stop.status_code, 200, stop.text)
+        self.assertEqual(self.ask("b", "旧话题。", "live", clientTurnSequence=2, previousTurnId="a").status_code, 409)
+        self.ask("d", "我们继续聊天吧。", clientTurnSequence=4, previousTurnId="c")
+        self.assertFalse(self.model.call_args.kwargs["recent_turns"])
+
+    def test_cancelled_parent_is_not_the_preceding_visible_turn(self):
+        self.deliver("a", self.ask("a", "我喜欢游泳。").json()["answer"])
+        self.ask("b", "我上周去了南昌。")
+        self.post("b", "/delivery", channel="text", state="cancelled")
+        self.ask("c", "上一句别记。")
+        self.ask("d", "我们继续聊天吧。")
+        self.assertEqual([t["text"] for t in self.model.call_args.kwargs["recent_turns"]
+                          if t["role"] == "user"], ["我喜欢游泳。"])
+
+    def test_late_first_post_cannot_supersede_a_newer_answer_or_change_order(self):
+        self.assertEqual(self.post("old", "/status").status_code, 404)
+        order = dict(clientTurnSequence=2, previousTurnId="old")
+        answer = self.ask("new", **order).json()["answer"]
+        self.assertEqual(self.ask("new", **order).json()["answer"], answer)
+        for turn, fields in (("old", dict(clientTurnSequence=1)), ("other", order),
+                             ("new", dict(order, previousTurnId="other")), ("unordered", {}),
+                             ("third", dict(clientTurnSequence=3, previousTurnId="old"))):
+            self.assertEqual(self.ask(turn, **fields).status_code, 409)
+        self.assertEqual(self.deliver("new", answer).status_code, 200)
+        self.assertEqual(self.model.call_count, 1)
+
+    def test_invalid_order_is_rejected_and_first_exclusion_does_not_claim_success(self):
+        for fields in (dict(clientTurnSequence=True), dict(clientTurnSequence=0),
+                       dict(previousTurnId="other"), dict(clientTurnSequence=2),
+                       dict(clientTurnSequence=2, previousTurnId="same")):
+            self.assertEqual(self.ask("same", **fields).status_code, 400)
+        answer = self.ask("first", "上一句别记。", clientTurnSequence=1).json()["answer"]
+        self.assertNotIn("我会跳过", answer["text"])
+        self.model.assert_not_called()
+
+    def test_long_turn_retains_subjects_instead_of_assigning_a_relatives_year_to_owner(self):
+        for index, person in enumerate(("妹妹", "我的同桌", "我同桌")):
+            self.scope["productSessionId"] = f"long-{index}"
+            text = "我在2015年毕业。" + "当时天气很好。" * 80 + person + "实际是2018年毕业。"
+            self.deliver("a", self.ask("a", text).json()["answer"])
+            self.ask("b", "哪年毕业的？")
+            cue = self.model.call_args.kwargs["recent_turns"][0]["text"]
+            self.assertIn("我在2015年毕业", cue)
+            self.assertIn(person + "实际是2018年毕业", cue)
+            self.assertLessEqual(len(cue), 500)
+
+    def test_cancel_answer_cannot_undo_owner_exclusion_or_drop_another_turn(self):
+        for i, text in enumerate(("我喜欢游泳。", "我上周去了南昌。")):
+            self.deliver(str(i), self.ask(str(i), text).json()["answer"])
+        command = "上一句别记。"
+        answer = self.ask("exclude", command).json()["answer"]
+        repo = self.store.owner_truth_echo_conversation_context_repository()
+        self.assertEqual(next(iter(repo._records.values()))["revision"], 3)
+        self.assertNotIn("南昌", str(repo._records))
+        for _ in range(2):
+            cancelled = self.post("exclude", "/delivery", channel="text", state="cancelled")
+            self.assertEqual(cancelled.json(), {"state": "cancelled"})
+        self.assertEqual(self.ask("exclude", command).json()["status"], "superseded")
+        self.assertEqual(self.deliver("exclude", answer).status_code, 409)
+        self.ask("next", "我们继续聊天吧。")
+        history = self.model.call_args.kwargs["recent_turns"]
+        self.assertEqual([t["text"] for t in history if t["role"] == "user"], ["我喜欢游泳。"])
+        self.assertEqual(sum(t["role"] == "assistant" for t in history), 1)
+        self.assertEqual(next(iter(repo._records.values()))["revision"], 3)
+
+    def test_exclusion_with_pending_parent_consumes_only_that_question(self):
+        self.deliver("first", self.ask("first", "我喜欢游泳。").json()["answer"])
+        self.ask("pending", "我上周去了南昌。", channel="live")
+        answer = self.ask("exclude", "上一句别记。", channel="live",
+                          replacesTurnId="pending").json()["answer"]
+        for _ in range(2):
+            receipt = self.deliver("exclude", answer, channel="live", state="notStarted", playbackAttemptId="p")
+            self.assertEqual(receipt.json()["conversationContext"]["revision"], 3)
+        self.ask("next", "我们继续聊天吧。")
+        history = self.model.call_args.kwargs["recent_turns"]
+        self.assertEqual([t["text"] for t in history if t["role"] == "user"], ["我喜欢游泳。"])
+
+    def test_lost_exclusion_receipt_does_not_apply_the_instruction_again(self):
+        self.deliver("keep", self.ask("keep", "我喜欢游泳。").json()["answer"])
+        self.ask("pending", "我上周去了南昌。")
+        answer = self.ask("exclude", "上一句别记。").json()["answer"]
+        self.assertEqual(self.ask("exclude", "上一句别记。").json()["answer"], answer)
+        self.ask("next", "我们继续聊天吧。")
+        history = self.model.call_args.kwargs["recent_turns"]
+        self.assertEqual([t["text"] for t in history if t["role"] == "user"], ["我喜欢游泳。"])
+        self.assertEqual(self.deliver("exclude", answer).status_code, 409)
+
+    def test_late_first_post_and_same_key_retry_generate_once(self):
+        missing = self.post("one", "/status")
+        self.assertEqual(missing.status_code, 404)
+        self.assertEqual(missing.json()["detail"]["code"], "echoTurnNotFound")
+        first = self.ask("one", channel="live").json()
+        same = self.ask("one", channel="live").json()
+        self.assertEqual(first["answer"], same["answer"])
+        self.assertFalse(same["shouldPlay"])
+        self.assertEqual(self.model.call_count, 1)
+        self.assertTrue(self.ask("another", channel="live").json()["shouldPlay"])
         self.assertEqual(self.model.call_count, 2)
 
     def test_text_cancel_fences_inflight_and_does_not_replay_or_change_a_delivered_turn(self):

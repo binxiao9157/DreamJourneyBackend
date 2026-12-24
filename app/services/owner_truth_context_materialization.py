@@ -186,18 +186,20 @@ class OwnerTruthContextMaterializationService:
                 if conflicts:
                     # A visible statement alone must not disclose a hidden alternative.
                     reviewable = {
-                        entry["citation"]["memoryVersionId"] for entry in projection["entries"]
+                        entry["citation"]["memoryVersionId"]: entry for entry in projection["entries"]
                         if entry["citation"]["memoryVersionId"] in conflicts
                         and entry.get("contentSchemaVersion") in _SUPPORTED_CONTENT_SCHEMA_VERSIONS
                         and entry.get("memoryKind") in _CONTENT_FIELD_BY_KIND
-                        and relevant_conflict(query, entry)
                     }
                     groups = projection["personMemoryModel"]["semanticConsolidation"]["groups"]
-                    needs_review = any(
-                        group["status"] == "conflict" and len(group["supportingMemoryVersionIds"]) >= 2
-                        and reviewable.issuperset(group["supportingMemoryVersionIds"])
-                        for group in groups
-                    )
+                    for group in groups:
+                        versions = group["supportingMemoryVersionIds"]
+                        if group["status"] != "conflict" or not versions:
+                            continue
+                        if all(v in reviewable and relevant_conflict(
+                                query, reviewable[v], single_version=len(versions) == 1) for v in versions):
+                            needs_review = True
+                            break
         else:
             selected_context = []
 

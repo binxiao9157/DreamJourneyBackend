@@ -22,7 +22,7 @@ from uuid import UUID, uuid5
 from .candidate_decisions import OwnerTruthCandidateSnapshot
 from .echo_evidence import declarative_part
 from .contracts import MemoryKind, OwnerTruthContractError, require_nonblank, require_uuid
-from .fact_scope import birth_place, different_scope, fact_scope, place_conflict
+from .fact_scope import birth_claims, birth_conflict, different_scope, fact_scope
 from .ontology import (
     OWNER_TRUTH_SCHEMA_VERSION_V5,
     canonicalize_memory_payload,
@@ -340,7 +340,7 @@ def _assertion_key(content: Mapping[str, Any]) -> tuple[str, str, str, str]:
     # precedence to tolerate harmless sentence rephrasing.
     value = object_label or statement
     subject = _normal_text(content.get("claimSubjectId") or content.get("memorySubjectId"))
-    if subject and birth_place(content):
+    if subject and birth_claims(content):
         return subject, "identity", "birthPlace", ""
     return subject, fact_type, predicate, value
 
@@ -1251,11 +1251,14 @@ def build_memory_changeset(
                 candidate_scope[:3] == target_scope[:3]
                 and not different_scope(candidate_content, target_content, conflict=True)
             )
-            if place_conflict(birth_place(candidate_content), birth_place(target_content)):
+            candidate_places, target_places = birth_claims(candidate_content), birth_claims(target_content)
+            if birth_conflict(candidate_places + target_places):
                 operation = _operation(
                     kind=OwnerTruthMemoryChangeOperationKind.DISPUTE,
                     candidate=candidate, candidate_content=candidate_content, target=target,
-                    reason="conflictingBirthPlaces", changed_fields=("object",),
+                    reason="conflictingBirthPlaces",
+                    changed_fields=("object",) if candidate_content.get("object") != target_content.get("object")
+                    else ("statement",),
                     added_evidence_count=len(new_evidence),
                 )
             elif polarity_conflicts and same_non_temporal_scope and temporal_relation != "disjoint":
@@ -1274,6 +1277,15 @@ def build_memory_changeset(
                     ),
                     changed_fields=("qualifiers.polarity", "qualifiers.validTime"),
                     added_evidence_count=len(new_evidence),
+                )
+            elif (candidate_places and target_places and candidate_places != target_places
+                  and not polarity_conflicts and not scopes_differ):
+                # A province and an explicitly qualified city are compatible,
+                # but the province alone cannot be evidence for the city.
+                operation = _operation(
+                    kind=OwnerTruthMemoryChangeOperationKind.ADD,
+                    candidate=candidate, candidate_content=candidate_content,
+                    reason="compatibleBirthPlaceDetail", added_evidence_count=len(candidate_evidence),
                 )
             elif _is_same_source_repetition(
                 candidate=candidate,
