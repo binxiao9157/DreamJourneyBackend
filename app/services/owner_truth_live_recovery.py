@@ -194,11 +194,23 @@ def progress(record: Mapping[str, Any], *, range_offset: int = 0, expected_versi
                 rangeOffset=range_offset,
                 nextRangeOffset=(range_offset+256 if max(len(received),len(missing))>range_offset+256 else None),
                 rangePageTruncated=max(len(received),len(missing))>range_offset+256,
-                snapshotRevision=len(record["snapshots"]), repairDeadline=record["repairDeadline"],
+                snapshotRevision=len(record["snapshots"]), pendingSnapshot=record["pendingSnapshot"],
+                repairDeadline=record["repairDeadline"],
                 observationBudget=dict(serverTime=datetime.now(timezone.utc).isoformat(),
                     leaseDeadline=record["leaseDeadline"], repairSeconds=record["policy"]["repair_seconds"],
                     heartbeatSeconds=record["policy"]["heartbeat_seconds"],
                     disconnectSeconds=record["policy"]["disconnect_seconds"]))
+
+
+def _close_window(record, now, policy):
+    # A late close and an overdue scan must converge, including after restarts.
+    ended = min(now, _date(record["leaseDeadline"]))
+    if record["closeRequestedAt"]:
+        ended = min(ended, _date(record["closeRequestedAt"]))
+    deadline = ended + timedelta(seconds=policy.repair_seconds)
+    if record["repairDeadline"]:
+        deadline = min(deadline, _date(record["repairDeadline"]))
+    record.update(closeRequestedAt=ended.isoformat(), repairDeadline=deadline.isoformat())
 
 
 def transition(record: Mapping[str, Any], *, action: str, generation: int, now: datetime,
@@ -232,9 +244,7 @@ def transition(record: Mapping[str, Any], *, action: str, generation: int, now: 
             raise LiveRecoveryConflict("immutableFinalSequence")
         if requested is not None and requested < max((int(k) for k in result["messages"]), default=0):
             raise LiveRecoveryConflict("finalSequenceBeforeReceivedBody")
-        if result["closeRequestedAt"] is None:
-            result["closeRequestedAt"] = now.isoformat()
-            result["repairDeadline"] = (now+timedelta(seconds=policy.repair_seconds)).isoformat()
+        _close_window(result, now, policy)
         if requested is not None and final is None:
             result["finalSequence"] = requested
             # Metadata-only completion also gets a new immutable snapshot.
@@ -278,9 +288,8 @@ def transition(record: Mapping[str, Any], *, action: str, generation: int, now: 
     elif action == "tick":
         if result["state"] in {"collecting", "disconnected"} and now >= _date(result["leaseDeadline"]):
             result["state"] = "repairing"
-            result["closeRequestedAt"] = result["leaseDeadline"]
-            # Anchored to persisted lease, not the time the worker restarted.
-            result["repairDeadline"] = (_date(result["leaseDeadline"])+timedelta(seconds=policy.repair_seconds)).isoformat()
+        if result["state"] == "repairing":
+            _close_window(result, now, policy)
         p = progress(result)
         ready = result["state"] == "repairing" and (
             (p["endPositionKnown"] and not p["missingRanges"])
@@ -381,9 +390,23 @@ class PostgresLiveRecoveryRepository:
             WHERE session_id=%s ORDER BY revision DESC LIMIT 1""",(session_id,))
         row=cur.fetchone()
         if row is not None:
+            manifest = row['publication_manifest'] or {}
+            current = int(row['revision']) == result['snapshotRevision'] and not result['pendingSnapshot']
+            # Input coverage, not the existence of a theme manifest, determines completeness.
+            if result['missingRanges']:
+                coverage = 'partial'
+            elif (not current or result['state'] != 'frozen' or not result['endPositionKnown']
+                  or result['rangeOffset'] or result['rangePageTruncated']
+                  or result['continuousSequence'] != result['finalSequence']
+                  or row['state'] not in ('published', 'noChange')):
+                coverage = 'unverified'
+            elif manifest.get('completeness') == 'partial':
+                coverage = 'partial'
+            else:
+                coverage = 'complete'
             result['publication']={'snapshotRevision':int(row['revision']),'state':row['state'],
-                'themeCount':len((row['publication_manifest'] or {}).get('themes',[])),
-                'isPartial':(row['publication_manifest'] or {}).get('completeness')=='partial'}
+                'themeCount':len(manifest.get('themes',[])), 'completeness':coverage,
+                'isPartial':coverage != 'complete'}
             if row['state'] == 'failed':
                 result['publication']['failureCode'] = (
                     'sourceUnavailable' if row.get('failure_code') in {

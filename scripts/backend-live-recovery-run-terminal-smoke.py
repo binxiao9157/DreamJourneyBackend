@@ -97,6 +97,9 @@ def model(request):
                 themes=[dict(key='scene',title='合成主题',summary='；'.join((a['content'].get('claim') or a['content'].get('summary')) for a in atoms),
                     atomIds=[a['atomId'] for a in atoms],evidenceIds=sorted({e for a in atoms for e in a['evidenceIds']}),
                     dimensions=sorted({d for a in atoms for d in a['dimensions']}))])
+            if active.get('split_topics'):
+                value['themes']=[dict(key=f'scene-{i}',title=f'合成主题{i}',summary=a['content']['claim'],
+                    atomIds=[a['atomId']],evidenceIds=a['evidenceIds'],dimensions=a['dimensions']) for i,a in enumerate(atoms)]
     else:return active['handler'](request)
     return httpx.Response(200,request=request,json={'choices':[{'finish_reason':'stop','message':{'content':json.dumps(value,ensure_ascii=False)}}]})
 model_server,model_thread=h.start_controlled_model_http(model)
@@ -160,6 +163,7 @@ try:
     def scene(name,text,target=None,relation='none',expected='published',question_only=False, missing_seq=None, unknown_end=False):
         sid,tid=str(uuid.uuid4()),str(uuid.uuid4());base=f'/v2/vaults/{vault}/interview-sessions'
         active.clear();active.update(target=target,relation=relation,omit_intent=name=='ambiguous-omit_intent',deny_intent=name=='ambiguous-deny_intent')
+        active['split_topics']=name=='review-pair'
         texts=text if isinstance(text,list) else [text]
         turns=[t for i,value in enumerate(texts) for t in (dict(index=2*i+1,role='user',text=value),dict(index=2*i+2,role='assistant',text='我听到了。'))]
         claims = ['我于2019年毕业于乙大学。'] if name == 'evidence-conflict' else texts
@@ -187,6 +191,12 @@ try:
             if row and row[0] in ('published','noChange','failed'):break
             time.sleep(.05)
         assert row and row[0]==expected,(row,result)
+        status=client.post(base+'/'+sid+'/recovery', headers=headers,
+                           json=dict(protocol='live-recovery-v1',generation=1,action='status'))
+        assert status.status_code==200,status.text
+        observed=status.json()
+        coverage='partial' if observed['missingRanges'] else 'unverified' if unknown_end else 'complete'
+        assert observed['publication']['completeness']==coverage,observed['publication']
         with psycopg.connect(DSN) as c:
             run=c.execute('SELECT state FROM owner_truth.live_memory_runs WHERE product_session_id=%s',(name,)).fetchone()
             assert run and run[0]=='published',('published snapshot must settle run',name,row[0],run)
@@ -375,6 +385,82 @@ try:
     assert preview.status_code == 200, preview.text
     confirm(card, action='reject')
     results['evidence-conflict'] = dict(bulkBlocked=True, explicitReview=True, rejectionAllowed=True)
+    from app.async_effects.owner_truth_memory_projection_worker import OwnerTruthMemoryProjectionWorkerRuntime
+    with psycopg.connect(DSN) as c:
+        sid=c.execute("SELECT id FROM owner_truth.interview_sessions WHERE product_session_id='short-A'").fetchone()[0]
+    path=f'/v2/vaults/{vault}/live-memory-themes'
+    params=dict(sessionId=str(sid),generation=1,snapshotRevision=1)
+    def review_status():
+        response=client.get(path,params={**params,'statusOnly':'true'},headers=headers)
+        assert response.status_code==200,response.text
+        return response.json()
+    assert review_status()['indexState']=='syncing'
+    assert review_status()['pendingCount']==0
+    assert not client.get(path,params=params,headers=headers).json()['themes']
+    assert client.get(path,params={**params,'snapshotRevision':99},headers=headers).status_code==409
+    projector=OwnerTruthMemoryProjectionWorkerRuntime(store=store,worker_id="local-index",
+        settings=replace(settings,owner_truth_memory_projection_worker_enabled=True,
+                         owner_truth_memory_search_projection_worker_enabled=True))
+    for _ in range(45):
+        step=projector.run_once()
+        if review_status()['indexState']=='ready': break
+    assert review_status()['indexState']=='ready',step
+    results['review-status']=dict(scoped=True,confirmedIndexReady=True)
+    scene('review-pair',['我在成都学木工。','我每周末练跑步。'])
+    with psycopg.connect(DSN) as c:
+        params['sessionId']=str(c.execute("SELECT id FROM owner_truth.interview_sessions WHERE product_session_id='review-pair'").fetchone()[0])
+    first,second=sorted(client.get(path,params=params,headers=headers).json()['themes'],
+                        key=lambda t: '成都学木工' not in next(iter(t['memberDetails'].values()))['statement'])
+    assert review_status()['pendingCount']==2
+    confirm(first)
+    assert review_status()['pendingCount']==1
+    confirm(second,'reject')
+    assert review_status()['pendingCount']==0
+    assert client.get(path,headers=headers).json()['themes']
+    results['review-pair']=dict(pendingCounts=[2,1,0],otherSessionsPreserved=True)
+    # Fail the outstanding projection work in this disposable vault. Only the
+    # explicit rebuild request can advance the search checkpoint now.
+    with psycopg.connect(DSN) as c:
+        versions=c.execute("SELECT count(*) FROM owner_truth.memory_versions WHERE vault_id=%s",(vault,)).fetchone()
+        c.execute("""UPDATE async_effects.jobs SET state='failed'
+            WHERE vault_id=%s AND resource_type='memoryVersion' AND state IN ('pending','retryWait')""",(vault,))
+    assert review_status()['indexState']=='failed'
+    retry_path=path+'/retry-index'
+    main.settings=replace(main.settings,owner_truth_memory_search_projection_worker_enabled=False)
+    assert client.post(retry_path,json=params,headers=headers).status_code==503
+    main.settings=replace(main.settings,owner_truth_memory_projection_worker_enabled=True,
+                          owner_truth_memory_search_projection_worker_enabled=True)
+    for _ in range(2):
+        retried=client.post(retry_path,json=params,headers=headers)
+        assert retried.status_code==200 and retried.json()['indexState']=='syncing',retried.text
+    step=projector.run_once()
+    assert review_status()['indexState']=='ready',step
+    assert client.post(retry_path,json=params,headers=headers).status_code==409
+    with psycopg.connect(DSN) as c:
+        assert c.execute("""SELECT state FROM owner_truth.source_projection_rebuild_requests
+            WHERE vault_id=%s AND reason_code='liveReviewIndexRetry'""",(vault,)).fetchall()==[('completed',)]
+        assert c.execute("SELECT count(*) FROM owner_truth.memory_versions WHERE vault_id=%s",(vault,)).fetchone()==versions
+    results['index-retry']=dict(doubleTap=True,oneRebuild=True,versionsUnchanged=True)
+    from app.services.owner_truth_formal_memory import (
+        OwnerTruthFormalMemoryService, OwnerTruthFormalMemoryCorrectionCommand, OwnerTruthFormalMemoryQuery)
+    library=OwnerTruthFormalMemoryService(store)
+    memory,=library.list(context=context,query=OwnerTruthFormalMemoryQuery(query='成都学木工')).items
+    version=memory.current_version
+    amendment=OwnerTruthFormalMemoryCorrectionCommand(
+        command_id='live-review-correct',expected_version=version.version_number,
+        expected_content_hash=version.content_hash,expected_content_schema_version=version.content_schema_version,
+        content_schema_version=version.content_schema_version,corrected_content={'statement':'我在昆明学木工。'},
+        second_confirmation=True)
+    check=library.preview(context=context,memory_id=memory.memory_id,command=amendment)
+    library.correct(context=context,memory_id=memory.memory_id,command=replace(amendment,
+        expected_change_set_id=check['expectedChangeSetId'],expected_proposal_hash=check['expectedProposalHash'],
+        expected_memory_revision=check['expectedMemoryRevision']))
+    assert not library.list(context=context,query=OwnerTruthFormalMemoryQuery(query='成都学木工')).items
+    assert library.list(context=context,query=OwnerTruthFormalMemoryQuery(query='昆明学木工')).items
+    assert review_status()['indexState']=='syncing',review_status()
+    step=projector.run_once()
+    assert review_status()['indexState']=='ready',step
+    results['corrected-index']=dict(oldVersionHidden=True,currentVersionReady=True)
     result=dict(database=DB,status='LOCAL_PG_PASS',scope='real local HTTP API + production Worker runtime + isolated PostgreSQL; controlled model HTTP; logical timestamps, not physical minutes',results=results,modelRequests=len(model_requests))
     (OUTPUT/'pg-result.json').write_text(json.dumps(result,ensure_ascii=False,indent=2))
     print(json.dumps(result,ensure_ascii=False,indent=2))

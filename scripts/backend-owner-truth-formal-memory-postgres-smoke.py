@@ -844,6 +844,9 @@ def main() -> None:
             query=OwnerTruthFormalMemoryQuery(query="%", limit=20),
         )
         require(not wildcard.items, "search wildcard characters must remain literal")
+        for needle in ("ownerStated", "evidenceMode", "confidence", "people", "_", initial_version_id):
+            result = service.list(context=context, query=OwnerTruthFormalMemoryQuery(query=needle, limit=1))
+            require(not result.items, "hidden metadata is not a searchable formal field: " + needle)
 
         first_command: OwnerTruthFormalMemoryCorrectionCommand | None = None
         first_receipt_id = ""

@@ -97,6 +97,52 @@ class LiveRecoveryTests(unittest.TestCase):
         self.assertEqual(snap['missingRanges'],[[3,4]])
         self.assertTrue(snap['endPositionKnown'])
 
+    def test_close_after_lease_uses_the_same_cutoff_in_both_scan_orders(self):
+        self.receipt(1)
+        initial = deepcopy(self.record)
+        for first in ("close", "tick"):
+            self.record = deepcopy(initial)
+            for action in (first, "tick" if first == "close" else "close"):
+                self.apply(action, 200, finalSequence=2)
+            self.record = deepcopy(self.record)
+            self.apply("tick", 201)
+            self.assertEqual(self.record["repairDeadline"], (self.now + timedelta(seconds=150)).isoformat())
+            self.assertEqual(self.record["snapshots"][-1]["missingRanges"], [[2, 2]])
+            self.receipt(2, 202)
+            self.assertTrue(progress(self.record)["pendingSnapshot"])
+            self.apply("tick", 203)
+            complete = deepcopy(self.record["snapshots"])
+            self.apply("close", 210, finalSequence=2)
+            self.apply("tick", 216)
+            self.assertEqual(self.record["snapshots"], complete)
+            self.assertEqual(complete[-1]["receivedRanges"], [[1, 2]])
+            self.assertFalse(progress(self.record)["pendingSnapshot"])
+
+    def test_no_manifest_does_not_prove_a_frozen_scene_is_complete(self):
+        from app.services.owner_truth_live_recovery import PostgresLiveRecoveryRepository
+        from unittest.mock import Mock
+        self.receipt(1)
+        self.apply("close", finalSequence=2)
+        self.apply("tick", 61)
+
+        def publication(**overrides):
+            cur = Mock()
+            cur.fetchone.side_effect = [
+                dict(revision=1, state="noChange", publication_manifest=None),
+                dict(pending=0, completed=0, age=0, exhausted=False), None,
+            ]
+            payload = dict(progress(self.record), **overrides)
+            return PostgresLiveRecoveryRepository._with_publication(cur, "session", payload)["publication"]
+
+        self.assertTrue(publication()["isPartial"])
+        self.assertEqual(publication()["completeness"], "partial")
+        self.receipt(2, 62)
+        self.assertEqual(publication()["completeness"], "unverified")
+        self.assertEqual(publication(pendingSnapshot=False, snapshotRevision=2)["completeness"], "unverified")
+        self.assertEqual(publication(pendingSnapshot=False, rangePageTruncated=True)["completeness"], "unverified")
+        self.assertEqual(publication(pendingSnapshot=False, endPositionKnown=False, finalSequence=None)["completeness"], "unverified")
+        self.assertEqual(publication(pendingSnapshot=False)["completeness"], "complete")
+
     def test_abnormal_short_does_not_need_end(self):
         for seq in range(1,5): self.receipt(seq)
         self.apply('tick',90)

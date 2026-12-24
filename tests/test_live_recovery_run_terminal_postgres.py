@@ -6,6 +6,7 @@ Controlled fault fixtures are rolled back or restored; no model is invoked here.
 import os
 from copy import deepcopy
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 from urllib.parse import urlparse
 
@@ -116,6 +117,64 @@ def _check_empty_snapshot_no_change_finishes(lane):
 
 
 class RecoveryRunTerminalPostgresTests(unittest.TestCase):
+    def test_close_and_restarted_scan_keep_lease_cutoff_and_no_change_gap(self):
+        for scan_first in (False, True):
+            with self.subTest(scan_first=scan_first), lane() as (conn, repo, run, snap, args):
+                sid = str(snap["session_id"])
+                scope = dict(session_id=sid, context=args["context"], authority_epoch=args["authority_epoch"])
+                now = datetime.now(timezone.utc)
+                lease = now - timedelta(seconds=110)
+                record = conn.execute("SELECT coordinates FROM owner_truth.live_recovery_sessions WHERE session_id=%s",
+                                      (sid,)).fetchone()["coordinates"]
+                # Leave the old immutable snapshot in place, with only the assistant
+                # message in the new input. Neither ordering may extend the lease.
+                record.update(state="collecting", leaseDeadline=lease.isoformat(), finalSequence=None,
+                              repairDeadline=None, closeRequestedAt=None, messages={"1": record["messages"]["2"]})
+                conn.execute("""UPDATE owner_truth.live_recovery_sessions SET coordinates=%s,next_scan_at=%s
+                                WHERE session_id=%s""", (Jsonb(record), lease, sid))
+                if scan_first:
+                    repo.scan(now=now)
+                repo.apply(**scope, generation=1, action="close", payload={"finalSequence": 2}, now=now)
+                repo = PostgresLiveRecoveryRepository(conn)
+                repo.scan(now=now + timedelta(seconds=1))
+                new_id = conn.execute("""SELECT id FROM owner_truth.live_recovery_snapshots
+                    WHERE session_id=%s AND revision>%s ORDER BY revision DESC LIMIT 1""",
+                    (sid, snap["revision"])).fetchone()["id"]
+                repo.publish_snapshot(**{**args, "snapshot_id": str(new_id), "source_id": None, "manifest": None})
+                current = repo.read(**scope)
+                self.assertEqual(datetime.fromisoformat(current["repairDeadline"]), lease + timedelta(seconds=60))
+                self.assertEqual(current["missingRanges"], [[2, 2]])
+                self.assertEqual(current["publication"]["state"], "noChange")
+                self.assertEqual(current["publication"]["completeness"], "partial")
+                self.assertTrue(current["publication"]["isPartial"])
+                repo.apply(**scope, generation=1, action="close", payload={"finalSequence": 2}, now=now)
+                repo.scan(now=now + timedelta(seconds=2))
+                self.assertEqual(repo.read(**scope)["snapshotRevision"], current["snapshotRevision"])
+
+    def test_session_review_is_bound_to_authority_snapshot_and_current_index(self):
+        from app.services.owner_truth_live_topics import PostgresLiveTopicRepository, LiveThemeConflict
+        with lane() as (conn, repo, run, snap, args):
+            topics = PostgresLiveTopicRepository(conn)
+            scope = dict(context=args["context"], session_id=str(snap["session_id"]),
+                         generation=run["capture_generation"], revision=snap["revision"])
+            status = topics.session_review(**scope)
+            self.assertEqual(status["pendingCount"], 0)
+            self.assertEqual(status["indexState"], "ready")
+            for change in (dict(session_id=str(uuid4())), dict(revision=snap["revision"]+1),
+                           dict(generation=42), dict(context=replace(scope["context"], actor_subject_id="foreign"))):
+                with self.assertRaises(LiveThemeConflict):
+                    topics.session_review(**{**scope, **change})
+            with self.assertRaises(LiveThemeConflict):
+                topics.session_review(**scope, retry=True)
+            # A ready checkpoint without the corresponding current version is insufficient.
+            removed = conn.execute("""DELETE FROM owner_truth.search_documents
+                WHERE memory_version_id IN (
+                    SELECT id FROM owner_truth.memory_versions WHERE source_id=%s)""", (snap["source_id"],))
+            self.assertGreater(removed.rowcount, 0)
+            self.assertNotEqual(topics.session_review(**scope)["indexState"], "ready")
+            self.assertEqual(conn.execute("SELECT publication_manifest FROM owner_truth.live_recovery_snapshots WHERE id=%s",
+                                         (snap["id"],)).fetchone()["publication_manifest"], snap["publication_manifest"])
+
     def test_blocked_job_reconciles_only_bound_pending_snapshot_and_rolls_back(self):
         with lane() as (conn, repo, run, snap, args):
             from app.async_effects.contracts import AsyncEffectIntent, AsyncEffectTarget

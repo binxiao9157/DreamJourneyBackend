@@ -901,6 +901,7 @@ class RouteOwnershipRegistry:
                 "ownerTruthInterviewSessionStart",
             ),
             _rule("GET", "/v2/vaults/{vault_id}/live-memory-themes",session,"ownerTruthLiveThemeList"),
+            _rule("POST", "/v2/vaults/{vault_id}/live-memory-themes/retry-index", session, "ownerTruthLiveIndexRetry"),
             _rule("POST", "/v2/vaults/{vault_id}/live-memory-themes/{topic_id}/preview",session,"ownerTruthLiveThemePreview"),
             _rule("POST", "/v2/vaults/{vault_id}/live-memory-themes/{topic_id}/confirm",session,"ownerTruthLiveThemeConfirm"),
             _rule(

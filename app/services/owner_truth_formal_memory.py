@@ -94,6 +94,25 @@ def _digest(value: Any) -> str:
     return sha256(_canonical_json(value).encode("utf-8")).hexdigest()
 
 
+_VISIBLE_FIELDS = ("event", "statement", "expression", "emotion", "summary", "title", "text", "claim", "label")
+
+
+def _visible_values(content):
+    for key in _VISIBLE_FIELDS:
+        if isinstance(value := content.get(key), str):
+            yield value
+    facets = content.get("facets") or {}
+    if not isinstance(facets, Mapping):
+        return
+    for key in OWNER_TRUTH_FACET_NAMES:
+        items = facets.get(key)
+        if not isinstance(items, (list, tuple)):
+            continue
+        for item in items:
+            if isinstance(item, Mapping) and isinstance(item.get("value"), str):
+                yield item["value"]
+
+
 def _postgres_ilike_literal(value: str) -> str:
     """Treat Owner search text as text, not as SQL LIKE wildcard syntax."""
 
@@ -465,8 +484,9 @@ class InMemoryOwnerTruthFormalMemoryRepository:
         if query.kind:
             values = [item for item in values if item.memory_kind == query.kind]
         if query.query:
-            needle = query.query.casefold()
-            values = [item for item in values if needle in _canonical_json(item.current_version.content).casefold()]
+            needle = query.query.lower()
+            values = [item for item in values if any(needle in value.lower()
+                      for value in _visible_values(item.current_version.content))]
         for facet in query.facets:
             values = [item for item in values if any(
                 isinstance(entry, Mapping) and str(entry.get("value") or "") == facet.value
@@ -547,7 +567,7 @@ class InMemoryOwnerTruthFormalMemoryRepository:
 class PostgresOwnerTruthFormalMemoryRepository:
     # Corrections keep the original evidence as well as their new source.
     # All referenced versions must still be visible, even on direct ID reads.
-    _CURRENT_SOURCES = """
+    CURRENT_SOURCES = """
         source.state = 'active'
         AND source.source_version = version.source_version
         AND source.owner_subject_id = memory.owner_subject_id
@@ -597,17 +617,29 @@ class PostgresOwnerTruthFormalMemoryRepository:
             "memory.owner_subject_id = %s",
             "memory.status = 'active'",
             "version.is_current = TRUE",
-            self._CURRENT_SOURCES,
+            self.CURRENT_SOURCES,
         ]
         params: list[Any] = [context.vault_id, context.owner_subject_id]
         if query.kind:
             conditions.append("memory.memory_kind = %s")
             params.append(query.kind)
         if query.query:
-            conditions.append(
-                "CAST(version.payload -> 'content' AS TEXT) ILIKE %s ESCAPE E'\\\\'"
-            )
-            params.append(f"%{_postgres_ilike_literal(query.query)}%")
+            conditions.append(r"""EXISTS (
+                SELECT 1 FROM (
+                    SELECT version.payload->'content'->>field AS text_value
+                    FROM unnest(%s::text[]) AS field
+                    WHERE jsonb_typeof(version.payload->'content'->field)='string'
+                    UNION ALL
+                    SELECT entry->>'value'
+                    FROM unnest(%s::text[]) AS facet
+                    CROSS JOIN LATERAL jsonb_array_elements(
+                        CASE WHEN jsonb_typeof(version.payload->'content'->'facets'->facet)='array'
+                             THEN version.payload->'content'->'facets'->facet ELSE '[]'::jsonb END
+                    ) AS entry WHERE jsonb_typeof(entry->'value')='string'
+                ) AS visible WHERE visible.text_value ILIKE %s ESCAPE E'\\'
+            )""")
+            params.extend((list(_VISIBLE_FIELDS), list(OWNER_TRUTH_FACET_NAMES),
+                           f"%{_postgres_ilike_literal(query.query)}%"))
         for facet in query.facets:
             conditions.append("(version.payload -> 'content' -> 'facets' -> %s) @> %s::jsonb")
             params.extend((facet.name, json.dumps([{"value": facet.value}], ensure_ascii=False)))
@@ -662,7 +694,7 @@ class PostgresOwnerTruthFormalMemoryRepository:
                   ON receipt.vault_id = version.vault_id AND receipt.id = version.decision_receipt_id
                 WHERE memory.vault_id = %s AND memory.id = %s
                   AND memory.owner_subject_id = %s AND memory.status = 'active'
-                  AND {self._CURRENT_SOURCES}
+                  AND {self.CURRENT_SOURCES}
                 ORDER BY version.version_number DESC
                 LIMIT %s
                 """,
@@ -755,7 +787,7 @@ class PostgresOwnerTruthFormalMemoryRepository:
                 WHERE memory.vault_id = %s AND memory.id = %s
                   AND memory.owner_subject_id = %s AND memory.status = 'active'
                   AND version.is_current = TRUE
-                  AND {self._CURRENT_SOURCES}
+                  AND {self.CURRENT_SOURCES}
                 FOR UPDATE OF memory, version
                 """,
                 (context.vault_id, memory_id, context.owner_subject_id),

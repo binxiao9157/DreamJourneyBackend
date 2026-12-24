@@ -10943,20 +10943,45 @@ def preview_owner_truth_candidate_changeset(
 
 
 @app.get("/v2/vaults/{vault_id}/live-memory-themes", include_in_schema=False)
-def read_owner_truth_live_themes(request: Request, vault_id: str, after: Optional[str] = None):
+def read_owner_truth_live_themes(request: Request, vault_id: str, after: Optional[str] = None,
+                                 sessionId: Optional[str] = None, generation: Optional[int] = None,
+                                 snapshotRevision: Optional[int] = None, statusOnly: bool = False):
     if not settings.owner_truth_live_recovery_enabled:
         raise HTTPException(status_code=404, detail="Live recovery is not enabled")
     from app.domain.owner_truth.live_topics import LiveThemeConflict
     try:
         context=_owner_truth_direct_candidate_review_context(request,vault_id=vault_id)
         with store.request_unit_of_work(correlation_id="live-theme-list",command_id="live-theme-list"):
-            page=store.owner_truth_live_topic_repository().list_pending(context=context,after_id=after)
+            repo = store.owner_truth_live_topic_repository()
+            scope = dict(context=context, session_id=sessionId, generation=generation, revision=snapshotRevision)
+            if statusOnly:
+                return JSONResponse(content=repo.session_review(**scope), headers={"Cache-Control":"no-store"})
+            page = repo.list_pending(after_id=after, **scope)
     except LiveThemeConflict as error:
         raise HTTPException(status_code=409,detail=str(error)) from None
     except OwnerTruthContractError as error:
         raise _owner_truth_candidate_review_http_error(error) from error
     return JSONResponse(content={"schemaVersion":"owner-truth-live-theme-inbox-v1","vaultId":vault_id,**page},
         headers={"Cache-Control":"no-store"})
+
+
+@app.post("/v2/vaults/{vault_id}/live-memory-themes/retry-index", include_in_schema=False)
+def retry_owner_truth_live_theme_index(request: Request, vault_id: str, payload: Dict[str, Any]):
+    from app.domain.owner_truth.live_topics import LiveThemeConflict
+    if not settings.owner_truth_live_recovery_enabled:
+        raise HTTPException(status_code=404, detail="Live recovery is not enabled")
+    context = _owner_truth_direct_candidate_review_context(request, vault_id=vault_id)
+    if not (settings.owner_truth_memory_projection_worker_enabled and
+            settings.owner_truth_memory_search_projection_worker_enabled):
+        raise HTTPException(status_code=503, detail={"code": "searchIndexUnavailable"})
+    try:
+        with store.request_unit_of_work(correlation_id="live-index-retry",command_id="live-index-retry"):
+            status = store.owner_truth_live_topic_repository().session_review(
+                context=context, session_id=payload.get("sessionId"), generation=payload.get("generation"),
+                revision=payload.get("snapshotRevision"), retry=True)
+        return JSONResponse(content=status, headers={"Cache-Control":"no-store"})
+    except LiveThemeConflict as error:
+        raise HTTPException(status_code=409, detail=str(error)) from None
 
 
 def _live_theme_group_command(request, vault_id, topic_id, payload, *, confirmation):

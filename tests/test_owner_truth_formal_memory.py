@@ -218,6 +218,23 @@ class OwnerTruthFormalMemoryTests(unittest.TestCase):
         with self.assertRaises(OwnerTruthFormalMemoryConflict):
             self.service.list(context=self.context, query=OwnerTruthFormalMemoryQuery(cursor=cursor))
 
+    def test_only_visible_current_formal_values_are_searched_before_paging(self):
+        def search(query):
+            return self.service.list(context=self.context, query=OwnerTruthFormalMemoryQuery(query=query, limit=1))
+
+        first, _ = self._activate("我是 2016 年毕业的。", place="老街",
+                                  created_at="2026-08-18T10:00:00+00:00", v5=True)
+        for needle in ("AI", "IT", "id", "unknown", "ownerStated", "people", "confidence", first, "%", "_"):
+            self.assertFalse(search(needle).items, needle)
+        for needle in ("毕业", "2016", "老街"):
+            self.assertEqual(search(needle).items[0].memory_id, first)
+        second, _ = self._activate("学习 AI，进度 50%_A\\B", place="老街",
+                                   created_at="2026-08-18T11:00:00+00:00")
+        for needle in ("ai", "AI", "50%_a\\b"):
+            self.assertEqual([item.memory_id for item in search(needle).items], [second])
+            self.assertIsNone(search(needle).next_cursor)
+        self.assertIsNotNone(search("老街").next_cursor)
+
     def test_list_supports_query_kind_facet_and_cursor(self) -> None:
         first_id, _ = self._activate(
             "在老院子里听外祖父讲故事",

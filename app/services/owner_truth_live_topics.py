@@ -5,7 +5,13 @@ one UoW. No source text or model response is trusted as a Candidate binding.
 """
 from app.domain.owner_truth.live_topics import LiveThemeConflict, digest, next_theme_revision, supported_atom_catalog
 from app.services.owner_truth_live_recovery import source_turns
+from app.services.owner_truth_formal_memory import PostgresOwnerTruthFormalMemoryRepository
 from app.domain.owner_truth.echo_evidence import review_evidence
+from app.domain.owner_truth.memory_projection import (
+    OWNER_TRUTH_MEMORY_PROJECTION_SCHEMA_VERSION, OWNER_TRUTH_MEMORY_PROJECTION_SOURCE,
+)
+from app.domain.owner_truth.search_documents import OWNER_TRUTH_SEARCH_DOCUMENT_PROJECTION_SCHEMA_VERSION
+from app.services.owner_truth_memory_projection_effects import MEMORY_PROJECTION_REBUILD_JOB_TYPE
 
 # A revision can retain members of several earlier snapshots. Check the source
 # of each member before pagination or CAS, not just the latest topic source.
@@ -23,6 +29,22 @@ _VISIBLE_MEMBERS = """NOT EXISTS (
         )
     )
 )"""
+
+_VISIBLE_TOPICS = f"""FROM owner_truth.live_memory_topics t
+    JOIN owner_truth.live_memory_topic_revisions r ON r.topic_id=t.id AND r.version=t.current_version
+    JOIN owner_truth.sources s ON s.id=r.source_id
+    WHERE t.vault_id=%s AND t.owner_subject_id=%s AND t.authority_epoch=%s
+      AND s.state='active' AND s.authority_epoch=t.authority_epoch AND s.owner_subject_id=t.owner_subject_id
+      AND s.vault_id=t.vault_id AND {_VISIBLE_MEMBERS}"""
+
+_IN_SESSION = """ AND EXISTS (
+    SELECT 1 FROM owner_truth.live_recovery_snapshots snap
+    WHERE snap.session_id=%s AND snap.revision<=%s AND (snap.id=r.snapshot_id OR EXISTS (
+        SELECT 1 FROM owner_truth.live_memory_topic_members member
+        JOIN owner_truth.memory_candidates candidate ON candidate.id=member.candidate_id
+        WHERE member.topic_id=t.id AND member.version=t.current_version AND candidate.source_id=snap.source_id
+    )))"""
+
 
 def fact_fingerprint(content):
     # Evidence location may move to a new immutable Source; typed fact meaning
@@ -65,7 +87,108 @@ class PostgresLiveTopicRepository:
         if row is None:raise LiveThemeConflict('themeUnavailable')
         return {**row['payload'],'state':row['state']}
 
-    def list_pending(self,*,context,limit=50,after_id=None):
+    @staticmethod
+    def _session(cur, context, epoch, session_id, generation, revision):
+        from uuid import UUID
+        try:
+            session_id = str(UUID(str(session_id)))
+        except ValueError:
+            raise LiveThemeConflict("invalidReviewSession") from None
+        if type(generation) is not int or type(revision) is not int or min(generation, revision) < 1:
+            raise LiveThemeConflict("invalidReviewSession")
+        cur.execute("""SELECT 1 FROM owner_truth.live_recovery_sessions l
+            JOIN owner_truth.live_recovery_snapshots p ON p.session_id=l.session_id
+            WHERE l.session_id=%s AND l.vault_id=%s AND l.owner_subject_id=%s AND l.authority_epoch=%s
+              AND (l.coordinates->>'generation')::int=%s AND p.revision=%s
+              AND p.state IN ('noChange','published') AND l.publication_authorization IS NOT NULL
+              AND NOT (l.coordinates->>'pendingSnapshot')::boolean
+              AND NOT EXISTS (SELECT 1 FROM owner_truth.live_recovery_snapshots newer
+                              WHERE newer.session_id=l.session_id AND newer.revision>p.revision)
+            FOR SHARE OF l""", (session_id, context.vault_id, context.owner_subject_id, epoch, generation, revision))
+        if cur.fetchone() is None:
+            raise LiveThemeConflict("reviewSnapshotChanged")
+        return session_id
+
+    def session_review(self, *, context, session_id, generation, revision, retry=False):
+        """Read current decisions separately from the immutable publication manifest."""
+        with self._cursor() as cur:
+            epoch = self._authority(cur, context, lock=retry)
+            sid = self._session(cur, context, epoch, session_id, generation, revision)
+            scope = (context.vault_id, context.owner_subject_id, epoch, sid, revision)
+            cur.execute("SELECT count(*) AS remaining " + _VISIBLE_TOPICS + _IN_SESSION +
+                        " AND t.state='pending'", scope)
+            pending = int(cur.fetchone()["remaining"])
+            index = self._session_index(cur, scope, retry)
+            return dict(sessionId=sid, generation=generation, snapshotRevision=revision,
+                        pendingCount=pending, indexState=index)
+
+    @staticmethod
+    def _session_index(cur, scope, retry):
+        # A submitted job is not a read receipt. Both projections must still
+        # reference this exact active version under the current rights revision.
+        cur.execute(f"""WITH accepted AS (
+            SELECT t.id,t.current_version,t.vault_id,t.owner_subject_id,t.authority_epoch
+            {_VISIBLE_TOPICS} {_IN_SESSION} AND t.state='accepted'
+        )
+        SELECT DISTINCT version.source_id, version.source_version, rev.revision, COALESCE(rights.revision,0) AS rights_revision,
+            (doc.memory_version_id IS NOT NULL AND mp.state='ready' AND cp.state='ready'
+             AND mp.projection_source=%s AND mp.schema_version=%s AND cp.schema_version=%s
+             AND mp.memory_revision=rev.revision AND mp.rights_revision=COALESCE(rights.revision,0)
+             AND cp.source_projection_checkpoint=mp.projection_hash) AS ready,
+            job.state AS job_state, retry.state AS retry_state
+        FROM accepted a
+        JOIN owner_truth.live_memory_topic_members tm ON tm.topic_id=a.id AND tm.version=a.current_version
+        JOIN owner_truth.decision_receipts d ON d.candidate_id=tm.candidate_id AND d.vault_id=a.vault_id
+          AND d.actor_subject_id=a.owner_subject_id AND d.authority_epoch=a.authority_epoch
+          AND d.decision IN ('accepted','corrected')
+        JOIN owner_truth.memory_versions original ON original.vault_id=a.vault_id AND original.decision_receipt_id=d.id
+        JOIN owner_truth.memories memory ON memory.vault_id=a.vault_id AND memory.id=original.memory_id
+          AND memory.authority_epoch=a.authority_epoch AND memory.owner_subject_id=a.owner_subject_id AND memory.status='active'
+        JOIN owner_truth.memory_versions version ON version.vault_id=a.vault_id
+          AND version.memory_id=memory.id AND version.is_current
+        JOIN owner_truth.sources source ON source.id=version.source_id AND source.vault_id=a.vault_id
+        JOIN owner_truth.memory_revisions rev ON rev.vault_id=a.vault_id
+        LEFT JOIN LATERAL (SELECT revision,rights_state FROM owner_truth.projection_rights_events
+          WHERE vault_id=a.vault_id AND authority_epoch=a.authority_epoch ORDER BY revision DESC LIMIT 1) rights ON TRUE
+        LEFT JOIN owner_truth.memory_projection_checkpoints mp ON mp.vault_id=a.vault_id
+          AND mp.authority_epoch=a.authority_epoch AND mp.owner_subject_id=a.owner_subject_id
+        LEFT JOIN owner_truth.search_document_checkpoints cp ON cp.vault_id=a.vault_id
+          AND cp.authority_epoch=a.authority_epoch AND cp.owner_subject_id=a.owner_subject_id
+        LEFT JOIN owner_truth.search_documents doc ON doc.vault_id=a.vault_id AND doc.authority_epoch=a.authority_epoch
+          AND doc.memory_version_id=version.id AND doc.memory_id=memory.id AND doc.content_hash=version.content_hash
+        LEFT JOIN async_effects.jobs job ON job.job_type=%s AND job.resource_type='memoryVersion'
+          AND job.vault_id=a.vault_id AND job.owner_subject_id=a.owner_subject_id AND job.authority_epoch=a.authority_epoch
+          AND job.resource_id=version.id::text AND job.resource_version=version.version_number AND job.payload_hash=version.content_hash
+        LEFT JOIN owner_truth.source_projection_rebuild_requests retry ON retry.vault_id=a.vault_id
+          AND retry.authority_epoch=a.authority_epoch AND retry.memory_revision=rev.revision
+          AND retry.rights_revision=COALESCE(rights.revision,0) AND retry.reason_code='liveReviewIndexRetry'
+        WHERE COALESCE(rights.rights_state,'active')='active'
+          AND {PostgresOwnerTruthFormalMemoryRepository.CURRENT_SOURCES}""",
+            (*scope, OWNER_TRUTH_MEMORY_PROJECTION_SOURCE, OWNER_TRUTH_MEMORY_PROJECTION_SCHEMA_VERSION,
+             OWNER_TRUTH_SEARCH_DOCUMENT_PROJECTION_SCHEMA_VERSION, MEMORY_PROJECTION_REBUILD_JOB_TYPE))
+        rows = cur.fetchall()
+        missing = [row for row in rows if not row['ready']]
+        if not missing:
+            if retry:
+                raise LiveThemeConflict("indexRetryNotRequired")
+            return "ready" if rows else "none"
+        if any(row["retry_state"] in ("pending", "processing") for row in missing):
+            return "syncing"
+        failed = next((row for row in missing if row["job_state"] in ("failed","blocked","cancelled","unknown")
+                       or row["retry_state"] == "blocked"), None)
+        if not retry:
+            return "failed" if failed else "syncing"
+        if not failed:
+            raise LiveThemeConflict("indexRetryNotRequired")
+        # The existing worker rebuilds the whole projection. Submit one request
+        # per vault revision, never replay a decision or reopen a terminal job.
+        cur.execute("""INSERT INTO owner_truth.source_projection_rebuild_requests
+            (vault_id,owner_subject_id,authority_epoch,source_id,source_version,memory_revision,rights_revision,reason_code)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,'liveReviewIndexRetry') ON CONFLICT DO NOTHING""",
+            (*scope[:3], failed["source_id"], failed["source_version"], failed["revision"], failed["rights_revision"]))
+        return "syncing" if cur.rowcount else "failed"
+
+    def list_pending(self,*,context,limit=50,after_id=None,session_id=None,generation=None,revision=None):
         if type(limit) is not int or not 1<=limit<=100:raise LiveThemeConflict('invalidThemePage')
         if after_id is not None:
             from uuid import UUID
@@ -73,14 +196,15 @@ class PostgresLiveTopicRepository:
             except (ValueError,TypeError):raise LiveThemeConflict('invalidThemePage') from None
         with self._cursor() as cur:
             epoch=self._authority(cur,context,lock=False)
-            cur.execute(f"""SELECT r.payload, s.created_at AS source_created_at FROM owner_truth.live_memory_topics t
-                JOIN owner_truth.live_memory_topic_revisions r ON r.topic_id=t.id AND r.version=t.current_version
-                JOIN owner_truth.sources s ON s.id=r.source_id
-                WHERE t.vault_id=%s AND t.owner_subject_id=%s AND t.authority_epoch=%s AND t.state='pending'
-                  AND s.state='active' AND s.authority_epoch=t.authority_epoch AND s.owner_subject_id=t.owner_subject_id
-                  AND {_VISIBLE_MEMBERS}
-                  AND (%s::uuid IS NULL OR t.id>%s::uuid)
-                ORDER BY t.id LIMIT %s""",(context.vault_id,context.owner_subject_id,epoch,after_id,after_id,limit+1))
+            where = _VISIBLE_TOPICS
+            params = [context.vault_id, context.owner_subject_id, epoch]
+            if any(value is not None for value in (session_id, generation, revision)):
+                sid = self._session(cur, context, epoch, session_id, generation, revision)
+                where += _IN_SESSION
+                params.extend((sid, revision))
+            cur.execute(f"""SELECT r.payload, s.created_at AS source_created_at {where}
+                  AND t.state='pending' AND (%s::uuid IS NULL OR t.id>%s::uuid)
+                ORDER BY t.id LIMIT %s""", (*params, after_id, after_id, limit+1))
             rows=cur.fetchall();page=[]
             for row in rows[:limit]:
                 # Read projection only: never modify the signed revision stored in PG.
@@ -91,7 +215,10 @@ class PostgresLiveTopicRepository:
                 page.append(payload)
             for payload in page:
                 self._member_details(cur, payload, context, epoch)
-            return {'themes':page,'nextCursor':page[-1]['topicId'] if len(rows)>limit else None}
+            result = {'themes':page,'nextCursor':page[-1]['topicId'] if len(rows)>limit else None}
+            if session_id is not None:
+                result.update(sessionId=sid, generation=generation, snapshotRevision=revision)
+            return result
 
     def _member_details(self,cur,payload,context,epoch):
         evidence = {a["atomId"]: [e["text"] for e in a["evidence"]]
