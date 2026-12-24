@@ -997,6 +997,7 @@ class ReleasePolicyCommandGate:
         ("/profile", "profileSettings"),
         ("/context/build", "echoTextInput"),
         ("/echo/answers", "echoTextInput"),
+        ("/echo/voice-launch-receipt", "echoTextInput"),
         ("/echo/delayed-replies", "echoDelayedReplies"),
         ("/auth/delete", "accountDeletion"),
         ("/auth/data-export", "accountDataExport"),

@@ -111,6 +111,12 @@ try:
     from unittest.mock import patch
     with psycopg.connect(DSN) as c:
         c.execute('INSERT INTO owner_truth.vaults(vault_id,owner_subject_id) VALUES(%s,%s) ON CONFLICT DO NOTHING',(owner,owner))
+    with psycopg.connect(DSN,autocommit=True) as c:
+        c.execute((ROOT/'deploy/admin-observer-v1.sql').read_text(encoding='utf-8'))
+    launch = dict(userId=owner, attemptId=str(uuid.uuid4()), launchKind='cold', outcome='listening', elapsedMs=100)
+    for _ in range(2):
+        ack = client.post('/echo/voice-launch-receipt', headers=headers, json=launch)
+        assert ack.status_code == 200 and ack.json() == {'received': True}, ack.status_code
     entered,release=threading.Event(),threading.Event()
     def answer(**kwargs):
         assert store._current_uow.get() is None, 'provider held a database connection'
@@ -176,9 +182,15 @@ try:
         assert spoken['shouldPlay'] and proxy.call_count == 2
         receipt = dict(live, answerId=spoken['answer']['answerId'], channel='live', playbackAttemptId='try-one')
         for state, segments, revision in [('started', [], 1), ('completed', [0], 2), ('completed', [0], 2)]:
-            ack = client.post('/echo/answers/delivery', headers=headers,
+            ack = client.post('/echo/answers/delivery',
+                              headers={**headers, 'X-Echo-First-Output-Ms':'123' if state == 'started' else '885'},
                               json=dict(receipt, state=state, playedSegments=segments))
             assert ack.status_code == 200 and ack.json()['conversationContext']['revision'] == revision, ack.text
+        with psycopg.connect(DSN) as c:
+            observations = c.execute("""SELECT kind,outcome,latency_ms FROM dj_admin_contract.echo_observations_v1
+                                        WHERE vault_id=%s ORDER BY kind""",(owner,)).fetchall()
+            assert observations == [('audio','completed',123),('microphone','listening',100),
+                                    ('text','displayed',None)], observations
         assert not client.post('/echo/answers/status', headers=headers, json=live).json()['shouldPlay']
         entered.clear()
         release.clear()
@@ -231,8 +243,10 @@ try:
     with psycopg.connect(DSN) as c:
         assert c.execute("""SELECT count(*),count(body),count(request_hash) FROM owner_truth.echo_answer_turns
                             WHERE vault_id=%s AND state='expired'""", (owner,)).fetchone() == (6, 0, 6)
+        assert c.execute("SELECT count(*) FROM dj_admin_contract.echo_observations_v1 WHERE vault_id=%s",
+                         (owner,)).fetchone() == (0,)
     results['echo-turns']=dict(concurrent=True,connectionReleased=True,deliveredOnce=True,expiredReplayDenied=True,
-                               expiredBodiesRemoved=True)
+                               expiredBodiesRemoved=True,observerReceiptDeduped=True,staleObservationsExcluded=True)
     store.close_pool()
     store=PostgresStore(dsn=DSN,pool_min_size=1,pool_max_size=5);store.open_pool(wait=True)
     main.store=store

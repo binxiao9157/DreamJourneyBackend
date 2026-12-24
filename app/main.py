@@ -27,6 +27,7 @@ from app.services.profile_avatar import normalize_avatar
 from app.core.config import settings
 from app.observability.metric_dispatch import OperationMetricDispatcher
 from app.observability.voice_launch_diagnostics import VoiceLaunchDiagnosticQueue
+from app.observability.events import EvidenceEventConflict
 from app.services.owner_truth_live_recovery import (
     PROTOCOL as LIVE_RECOVERY_PROTOCOL, LiveRecoveryConflict,
 )
@@ -18176,11 +18177,50 @@ def echo_answer_delivery(request: Request, payload: Dict[str, Any]) -> JSONRespo
     owner, payload = _principal_owned_payload(request, payload)
     context = _owner_truth_private_echo_session_context(request, owner_subject_id=owner, payload=payload)
     try:
-        result = EchoTurn(store, context, payload).deliver(payload)
+        result = EchoTurn(store, context, payload).deliver(
+            payload, first_output_ms=request.headers.get("X-Echo-First-Output-Ms"),
+            end_reason=request.headers.get("X-Echo-End-Reason"),
+        )
     except OwnerTruthEchoConversationContextError as error:
         raise HTTPException(503, detail={"code":"ownerTruthEchoConversationContextUnavailable",
                                         "retryable":True}) from error
     return JSONResponse(content=result, headers={"Cache-Control":"no-store"})
+
+
+@app.post("/echo/voice-launch-receipt")
+def echo_voice_launch_receipt(request: Request, payload: Dict[str, Any]) -> JSONResponse:
+    owner, payload = _principal_owned_payload(request, payload)
+    if not _request_user_principal_id(request):
+        raise HTTPException(401, detail="authenticated user is required")
+    attempt, elapsed = payload.get("attemptId"), payload.get("elapsedMs")
+    kind, outcome = payload.get("launchKind"), payload.get("outcome")
+    if (set(payload) != {"userId", "attemptId", "launchKind", "outcome", "elapsedMs"}
+            or not isinstance(attempt, str) or not re.fullmatch(
+                r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", attempt)
+            or type(elapsed) is not int or not 0 <= elapsed <= 600_000
+            or kind not in ("cold", "postSave", "reentry")
+            or outcome not in ("listening", "failed", "timeout", "cancelled")):
+        raise HTTPException(400, detail="invalid voice observation")
+    vault = store.get_owner_truth_vault(owner)
+    if not vault or vault["ownerSubjectId"] != owner or vault["status"] != "active":
+        raise HTTPException(403, detail="active personal vault required")
+    # Launch may fail before any session exists. Keep only an owner-scoped,
+    # short-lived observation, never the ticket, transcript or provider response.
+    now = datetime.now(timezone.utc)
+    scope = f"echo-mic-v1:{vault['authorityEpoch']}:{owner}"
+    principal = hashlib.sha256(scope.encode()).hexdigest()
+    key = "echo-mic-" + hashlib.sha256((principal + attempt).encode()).hexdigest()
+    event = dict(type="operation", operation="echoMicrophone", eventId=key, operationId=key,
+                 principalHash=principal, feature=kind, reason=outcome, state="observed",
+                 occurredAt=now, latencyMs=elapsed if outcome == "listening" else None,
+                 env=settings.environment, build=f"backend-{app.version}")
+    try:
+        store.append_evidence_event(event, retention_class="operationalTemporary",
+                                    expires_at_iso=(now + timedelta(days=1)).isoformat())
+    except EvidenceEventConflict:
+        # Same attempt received twice with a different server timestamp: first wins.
+        pass
+    return JSONResponse(content={"received": True}, headers={"Cache-Control":"no-store"})
 
 
 @app.post("/echo/answers")

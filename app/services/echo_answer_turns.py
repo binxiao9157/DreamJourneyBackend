@@ -155,6 +155,7 @@ class EchoTurn:
         body = self._check_answer(row, last)
         if row["state"] == "processing" and now.timestamp() >= body["deadline"]:
             row["state"] = "failed"
+            body["failureKind"] = "timeout"
         result = dict(status=row["state"], shouldPlay=False, retryable=row["state"] == "failed")
         if row["state"] == "answered":
             result.update(answer=body["answer"], delivery=body.get("delivery"))
@@ -242,6 +243,7 @@ class EchoTurn:
             self.context_gap = body.get("contextGap", False)
             self.asked = tuple(body.get("asked", ()))
             row["state"] = "processing"
+            body.pop("failureKind", None)
             body.update(attempt=self.attempt, deadline=now.timestamp() + 120)
         return None
 
@@ -250,8 +252,11 @@ class EchoTurn:
             if (not row or row["ordinal"] != last["ordinal"] or row["state"] != "processing"
                     or row["body"]["attempt"] != self.attempt):
                 _deny("echoTurnSuperseded")
-            if failed or now.timestamp() >= row["body"]["deadline"]:
+            timed_out = now.timestamp() >= row["body"]["deadline"]
+            if failed or timed_out:
                 row["state"] = "failed"
+                if timed_out:
+                    row["body"]["failureKind"] = "timeout"
                 return {"status": "failed", "retryable": True, "shouldPlay": False}
             if invalid_evidence(self.store, self.context, self.evidence):
                 _deny("echoEvidenceChanged")
@@ -261,7 +266,7 @@ class EchoTurn:
             row["body"].update(answer=answer, evidence=list(self.evidence))
             return dict(status="answered", shouldPlay=row["body"]["channel"] == "live", answer=answer)
 
-    def deliver(self, payload):
+    def deliver(self, payload, *, first_output_ms=None, end_reason=None):
         if set(payload) - {"userId","personaScope","digitalHumanId","productSessionId","clientTurnId",
                            "channel","answerId","state","playbackAttemptId","playedSegments"}:
             _deny("invalidEchoReceipt", 400)
@@ -305,13 +310,24 @@ class EchoTurn:
                 _deny("echoTurnSuperseded")
             if state == "completed" and existing != "started":
                 _deny("echoPlaybackNotStarted")
+            if state == "notStarted" and existing == "started":
+                _deny("echoPlaybackAlreadyStarted")
             segments = payload.get("playedSegments", [])
             if (segments != ([0] if state == "completed" else [])
                     or (segments and type(segments[0]) is not int)):
                 _deny("invalidEchoSegments", 400)
+            # Metrics cannot change the receipt, nor can a retry replace a first observation.
+            if (existing is None and state in ("displayed", "started")
+                    and first_output_ms and first_output_ms.isascii() and first_output_ms.isdecimal()
+                    and len(first_output_ms) <= 6 and int(first_output_ms) <= 600_000):
+                body["firstOutputMs"] = int(first_output_ms)
+            if state in ("notStarted", "interrupted") and end_reason in (
+                    "stopped", "interrupted", "failed", "timeout", "unknown"):
+                body["endReason"] = end_reason
             body.update(delivery=state, attemptId=attempt)
             answer = body["answer"]
             if state == "started":
+                body["playbackStarted"] = True
                 return dict(state=state, conversationContext=answer["conversationContext"])
             if state in ("displayed", "completed") and (key := question_key(answer["text"])):
                 body["asked"] = [*body.get("asked", ()), key][-5:]

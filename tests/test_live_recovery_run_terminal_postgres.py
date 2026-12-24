@@ -128,19 +128,22 @@ class RecoveryRunTerminalPostgresTests(unittest.TestCase):
             reader = SimpleNamespace(_fetchone=lambda sql, params: conn.execute(sql, params).fetchone())
             def pending():
                 return PostgresStore.live_owner_projection_pending(reader, owner)
+            # The smoke rotates the personal vault independently of the Live fixture vault.
+            epoch = conn.execute("SELECT authority_epoch FROM owner_truth.vaults WHERE vault_id=%s",
+                                 (owner,)).fetchone()["authority_epoch"]
             conn.execute("INSERT INTO owner_truth.memory_revisions(vault_id,revision) VALUES(%s,1)", (owner,))
             conn.execute("""INSERT INTO owner_truth.memory_projection_checkpoints
                 (vault_id,authority_epoch,owner_subject_id,projection_source,state,entry_count,source_hash,
                  projection_hash,schema_version,created_at,updated_at,rights_revision,rights_event_hash,memory_revision)
-                SELECT owner_subject_id, authority_epoch, owner_subject_id, projection_source, 'ready',
+                SELECT owner_subject_id, %s, owner_subject_id, projection_source, 'ready',
                        entry_count, source_hash, projection_hash, schema_version, created_at, updated_at,
                        0, 'none', 1
-                FROM owner_truth.memory_projection_checkpoints WHERE vault_id=%s""", (run['vault_id'],))
+                FROM owner_truth.memory_projection_checkpoints WHERE vault_id=%s""", (epoch, run['vault_id']))
             conn.execute("UPDATE owner_truth.memory_revisions SET revision=2 WHERE vault_id=%s", (owner,))
             self.assertFalse(pending())
             PostgresEffectKernelRepository(conn).accept(build_memory_projection_rebuild_effect_intent_for_version(
                 context=OwnerTruthCommandContext(vault_id=owner, owner_subject_id=owner, actor_subject_id=owner),
-                memory_version_id=str(uuid4()), memory_version=1, authority_epoch=0, content_hash='a'*64))
+                memory_version_id=str(uuid4()), memory_version=1, authority_epoch=epoch, content_hash='a'*64))
             self.assertTrue(pending())
             conn.execute("""UPDATE owner_truth.memory_projection_checkpoints
                             SET memory_revision=2, state='ready' WHERE vault_id=%s""", (owner,))
@@ -148,7 +151,7 @@ class RecoveryRunTerminalPostgresTests(unittest.TestCase):
             for revision, state in [(1, 'active'), (2, 'revoked')]:
                 conn.execute("""INSERT INTO owner_truth.projection_rights_events
                     (vault_id,authority_epoch,revision,owner_subject_id,rights_state,event_hash,command_id_hash)
-                    VALUES(%s,0,%s,%s,%s,%s,%s)""", (owner, revision, owner, state,
+                    VALUES(%s,%s,%s,%s,%s,%s,%s)""", (owner, epoch, revision, owner, state,
                                                        str(revision)*64, str(revision+2)*64))
                 self.assertEqual(pending(), state == 'active')
 

@@ -30,6 +30,65 @@ class EchoTurnTests(unittest.TestCase):
         return self.post(turn, "/delivery", answerId=answer["answerId"],
             **{"channel":"text", "state":"displayed", **fields})
 
+    def test_delivery_observation_is_optional_first_output_is_once_and_cannot_be_invented(self):
+        repo = self.store.owner_truth_echo_conversation_context_repository()
+        def row():
+            return next(reversed(repo._answer_turns.values()))["body"]
+        def report(turn, answer, state, ms=None, reason=None):
+            headers = {}
+            if ms is not None:
+                headers["X-Echo-First-Output-Ms"] = str(ms)
+            if reason:
+                headers["X-Echo-End-Reason"] = reason
+            body = dict(self.scope, clientTurnId=turn, answerId=answer["answerId"], state=state,
+                        channel="text" if state == "displayed" else "live")
+            if state != "displayed":
+                body.update(playbackAttemptId="p", playedSegments=[0] if state == "completed" else [])
+            return self.client.post("/echo/answers/delivery", headers=headers, json=body)
+
+        live = self.ask("a", channel="live").json()["answer"]
+        self.assertNotIn("firstOutputMs", row())
+        self.assertEqual(report("a", live, "started", 815).status_code, 200)
+        report("a", live, "started", 999)
+        self.assertEqual(report("a", live, "notStarted", 321).status_code, 409)
+        report("a", live, "completed", 2250)
+        self.assertEqual((row()["firstOutputMs"], row()["delivery"]), (815, "completed"))
+        for state, reason in [("notStarted","timeout"), ("interrupted","stopped"),
+                              ("interrupted","interrupted"), ("interrupted","failed")]:
+            a = self.ask(reason, channel="live").json()["answer"]
+            if state == "interrupted":
+                report(reason, a, "started", 403)
+            self.assertEqual(report(reason, a, state, 913, reason).status_code, 200)
+            self.assertEqual(row()["endReason"], reason)
+            self.assertEqual(row().get("firstOutputMs"), 403 if state == "interrupted" else None)
+        for i, ms in enumerate([None, "", "-1", "1.0", "600001", "9"*50, "125"]):
+            turn = "text" + str(i)
+            a = self.ask(turn).json()["answer"]
+            self.assertEqual(report(turn, a, "displayed", ms, "synthetic-secret").status_code, 200)
+            self.assertEqual(row().get("firstOutputMs"), 125 if ms == "125" else None)
+            self.assertNotIn("synthetic-secret", str(row()))
+
+    def test_microphone_observation_requires_owner_and_never_accepts_free_text(self):
+        data = dict(userId="owner-A", attemptId="113da053-aaf2-41bd-bb66-446655440000",
+                    outcome="listening", launchKind="cold", elapsedMs=122)
+        def post(**changes):
+            return self.client.post("/echo/voice-launch-receipt", json={**data, **changes})
+        self.assertEqual(post().status_code, 401)
+        with patch.object(main, "_request_user_principal_id", return_value="owner-A"), patch.object(
+                self.store, "get_owner_truth_vault", return_value={"ownerSubjectId":"owner-A", "status":"active",
+                                                                   "authorityEpoch":0}):
+            self.assertEqual(post(userId="owner-B").status_code, 403)
+            for change in [dict(extra="正文"), dict(launchKind="foo"), dict(elapsedMs=True),
+                           dict(elapsedMs=-1), dict(attemptId="x"), dict(outcome="anything")]:
+                self.assertEqual(post(**change).status_code, 400)
+            for _ in range(2):
+                self.assertEqual(post().status_code, 200)
+            events = self.store.list_evidence_events(operation="echoMicrophone")
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]["payload"]["latencyMs"], 122)
+            self.assertNotIn("owner-A", str(events))
+            self.assertNotIn(data["attemptId"], str(events))
+
     def test_cancel_never_retrieves_or_searches_and_correction_survives(self):
         from dataclasses import replace
         with patch.object(main, "settings", replace(main.settings, echo_public_search_enabled=True)), \
@@ -100,6 +159,10 @@ class EchoTurnTests(unittest.TestCase):
         self.assertFalse(result["shouldPlay"])
         self.assertNotIn("answer", result)
         self.assertTrue(self.post("a", "/status").json()["retryable"])
+        self.assertEqual(next(iter(repo._answer_turns.values()))["body"]["failureKind"], "timeout")
+        self.model.side_effect = None
+        self.assertEqual(self.ask("a", "字" * 2000, "live", retry=True).json()["status"], "answered")
+        self.assertNotIn("failureKind", next(iter(repo._answer_turns.values()))["body"])
 
     def test_lost_delivery_and_unavailable_context_cannot_admit_a_second_turn(self):
         self.ask("a")

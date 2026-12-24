@@ -55,5 +55,40 @@ CREATE OR REPLACE VIEW dj_admin_contract.source_content_v1 WITH(security_barrier
  SELECT s.id::text id,md5('dj-admin-v1:'||s.owner_subject_id) account_id,s.vault_id,s.state,
  CASE WHEN s.state='active' THEN s.content_payload ELSE NULL END content
  FROM owner_truth.sources s;
+-- Rolling 24h, independent of the 90-day organization snapshot. No body,
+-- provider payload, transcript, attempt, answer or session identifier.
+CREATE OR REPLACE VIEW dj_admin_contract.echo_observations_v1 WITH(security_barrier=true) AS
+ SELECT md5('dj-admin-v1:'||t.owner_subject_id) account_id,t.vault_id,
+        t.expires_at - interval '24 hours' AS created_at,t.body->>'channel' AS entry,
+        CASE WHEN t.body->>'channel'='live' THEN 'audio' ELSE 'text' END AS kind,
+        NULL::text AS launch_kind,
+        CASE WHEN t.state='superseded' THEN 'cancelled'
+             WHEN t.state='failed' THEN CASE WHEN t.body->>'failureKind'='timeout' THEN 'timeout' ELSE 'failed' END
+             WHEN t.body->>'delivery' IN ('completed','displayed') THEN t.body->>'delivery'
+             WHEN t.body->>'endReason' IN ('stopped','interrupted','timeout','failed','unknown') THEN t.body->>'endReason'
+             WHEN t.body->>'delivery'='notStarted' THEN 'not_started'
+             WHEN t.body->>'delivery'='interrupted' THEN 'interrupted'
+             ELSE 'unknown' END AS outcome,
+        t.state='answered' AS generated,
+        coalesce(t.body->>'playbackStarted'='true' OR t.body->>'delivery' IN ('started','completed'),false) AS started,
+        CASE WHEN (t.body->>'delivery'='displayed' OR t.body->>'playbackStarted'='true')
+                   AND t.body->>'firstOutputMs' ~ '^[0-9]{1,6}$'
+             THEN (t.body->>'firstOutputMs')::integer END AS latency_ms
+ FROM owner_truth.echo_answer_turns t JOIN owner_truth.vaults v
+   ON v.vault_id=t.vault_id AND v.owner_subject_id=t.owner_subject_id AND v.authority_epoch=t.authority_epoch
+ WHERE v.status='active' AND t.expires_at>now() AND t.persona_scope='personal'
+   AND t.body->>'channel' IN ('text','live') AND t.state IN ('answered','failed','superseded','processing')
+ UNION ALL
+ SELECT md5('dj-admin-v1:'||v.owner_subject_id),v.vault_id,e.occurred_at,'live','microphone',
+        e.payload->>'feature',e.payload->>'reason',false,false,
+        CASE WHEN e.payload->>'reason'='listening' AND e.payload->>'latencyMs' ~ '^[0-9]{1,6}$'
+             THEN (e.payload->>'latencyMs')::integer END
+ FROM public.evidence_events e JOIN owner_truth.vaults v
+   ON v.vault_id=v.owner_subject_id AND v.status='active'
+   AND encode(sha256(convert_to('echo-mic-v1:'||v.authority_epoch||':'||v.owner_subject_id,'UTF8')),'hex')=e.payload->>'principalHash'
+ WHERE e.event_type='operation' AND e.payload->>'operation'='echoMicrophone'
+   AND e.occurred_at>=now()-interval '24 hours' AND e.expires_at>now()
+   AND e.payload->>'feature' IN ('cold','postSave','reentry')
+   AND e.payload->>'reason' IN ('listening','failed','timeout','cancelled');
 REVOKE ALL ON ALL TABLES IN SCHEMA dj_admin_contract FROM PUBLIC;
 COMMIT;
