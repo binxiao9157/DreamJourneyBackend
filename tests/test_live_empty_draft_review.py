@@ -23,7 +23,7 @@ class EmptyDraftReviewTests(unittest.TestCase):
         self.assertIn("仍是 query", prompt)
         self.assertIn("草案为空不代表没有事实", prompt)
         self.assertIn("仍须列入 omittedFactBearingTurnIndices", prompt)
-        self.assertEqual(self.proxy.support_prompt_version, "owner-truth-live-memory-support-v4")
+        self.assertEqual(self.proxy.support_prompt_version, "owner-truth-live-memory-support-v6")
         self.assertEqual((body["temperature"], body["max_tokens"]), (0, 4096))
 
     def test_only_empty_drafts_receive_the_extra_rule(self):

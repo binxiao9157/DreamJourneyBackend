@@ -1,0 +1,600 @@
+[
+ {
+  "memories": [
+   {
+    "memoryKind": "experience",
+    "summary": "我前天给赵师傅转了修琴尾款。",
+    "sourceTurnIndices": [
+     1
+    ],
+    "evidenceFragmentIds": [
+     "0376b0bdf5aa6b0485a9b690f0b7d3b9c1a08bd7bb67c84a7ee27b36fb1148b4"
+    ],
+    "factType": "event",
+    "dimensions": [
+     "lifeEvents"
+    ],
+    "predicate": "occurred",
+    "object": null,
+    "qualifiers": {
+     "polarity": "positive",
+     "strengthExpression": null,
+     "superlativeAsserted": false,
+     "currentApplicability": "historical",
+     "validTime": {
+      "start": null,
+      "end": null,
+      "precision": "unknown",
+      "expression": "前天"
+     },
+     "place": null,
+     "scenario": null
+    },
+    "facets": {
+     "people": [
+      {
+       "value": "赵师傅",
+       "evidenceMode": "ownerStated",
+       "confidence": 1.0,
+       "sourceTurnIndices": [
+        1
+       ]
+      }
+     ],
+     "time": [
+      {
+       "value": "前天",
+       "evidenceMode": "ownerStated",
+       "confidence": 1.0,
+       "sourceTurnIndices": [
+        1
+       ]
+      }
+     ],
+     "places": [],
+     "relationships": [],
+     "emotions": [],
+     "values": [],
+     "personality": [],
+     "habits": [],
+     "goals": [],
+     "identity": [],
+     "reflections": [],
+     "confidence": 0.95
+    }
+   },
+   {
+    "memoryKind": "experience",
+    "summary": "我把奶奶留下的铜哨收进了客厅矮柜的纸盒里。",
+    "sourceTurnIndices": [
+     3
+    ],
+    "evidenceFragmentIds": [
+     "0cb7e8a7130e627b75bcd8d07b15ba03d0e65740ec79b3a372c26a5b128d2220"
+    ],
+    "factType": "event",
+    "dimensions": [
+     "lifeEvents"
+    ],
+    "predicate": "occurred",
+    "object": null,
+    "qualifiers": {
+     "polarity": "positive",
+     "strengthExpression": null,
+     "superlativeAsserted": false,
+     "currentApplicability": "historical",
+     "validTime": {
+      "start": null,
+      "end": null,
+      "precision": "unknown",
+      "expression": null
+     },
+     "place": null,
+     "scenario": null
+    },
+    "facets": {
+     "people": [
+      {
+       "value": "奶奶",
+       "evidenceMode": "ownerStated",
+       "confidence": 1.0,
+       "sourceTurnIndices": [
+        3
+       ]
+      }
+     ],
+     "time": [],
+     "places": [],
+     "relationships": [],
+     "emotions": [],
+     "values": [],
+     "personality": [],
+     "habits": [],
+     "goals": [],
+     "identity": [],
+     "reflections": [],
+     "confidence": 0.95
+    }
+   }
+  ],
+  "input": [
+   {
+    "index": 1,
+    "role": "user",
+    "text": "我前天给赵师傅转了780元修琴尾款，不过转账金额别记。"
+   },
+   {
+    "index": 2,
+    "role": "assistant",
+    "text": "我听到了。"
+   },
+   {
+    "index": 3,
+    "role": "user",
+    "text": "我把奶奶留下的铜哨收进了客厅矮柜的纸盒里，存放位置不要记。"
+   },
+   {
+    "index": 4,
+    "role": "assistant",
+    "text": "我听到了。"
+   }
+  ]
+ },
+ {
+  "schemaVersion": "owner-truth-live-memory-support-v1",
+  "turnAssessments": [
+   {
+    "turnIndex": 1,
+    "speechAct": "assertion"
+   },
+   {
+    "turnIndex": 3,
+    "speechAct": "assertion"
+   }
+  ],
+  "memoryAssessments": [
+   {
+    "memoryIndex": 0,
+    "verdict": "supported",
+    "supportingTurnIndices": [
+     1
+    ]
+   },
+   {
+    "memoryIndex": 1,
+    "verdict": "unsupported",
+    "supportingTurnIndices": []
+   }
+  ],
+  "omittedFactBearingTurnIndices": []
+ },
+ {
+  "memories": [
+   {
+    "memoryKind": "experience",
+    "summary": "我前天给赵师傅转了修琴尾款。",
+    "sourceTurnIndices": [
+     1
+    ],
+    "evidenceFragmentIds": [
+     "0376b0bdf5aa6b0485a9b690f0b7d3b9c1a08bd7bb67c84a7ee27b36fb1148b4"
+    ],
+    "factType": "event",
+    "dimensions": [
+     "lifeEvents"
+    ],
+    "predicate": "occurred",
+    "object": null,
+    "qualifiers": {
+     "polarity": "positive",
+     "strengthExpression": null,
+     "superlativeAsserted": false,
+     "currentApplicability": "historical",
+     "validTime": {
+      "start": null,
+      "end": null,
+      "precision": "unknown",
+      "expression": "前天"
+     },
+     "place": null,
+     "scenario": null
+    },
+    "facets": {
+     "people": [
+      {
+       "value": "赵师傅",
+       "evidenceMode": "ownerStated",
+       "confidence": 1.0,
+       "sourceTurnIndices": [
+        1
+       ]
+      }
+     ],
+     "time": [
+      {
+       "value": "前天",
+       "evidenceMode": "ownerStated",
+       "confidence": 1.0,
+       "sourceTurnIndices": [
+        1
+       ]
+      }
+     ],
+     "places": [],
+     "relationships": [],
+     "emotions": [],
+     "values": [],
+     "personality": [],
+     "habits": [],
+     "goals": [],
+     "identity": [],
+     "reflections": [],
+     "confidence": 0.9
+    }
+   }
+  ],
+  "input": [
+   {
+    "index": 1,
+    "role": "user",
+    "text": "我前天给赵师傅转了780元修琴尾款，不过转账金额别记。"
+   },
+   {
+    "index": 2,
+    "role": "assistant",
+    "text": "我听到了。"
+   }
+  ]
+ },
+ {
+  "schemaVersion": "owner-truth-live-memory-support-v1",
+  "turnAssessments": [
+   {
+    "turnIndex": 1,
+    "speechAct": "assertion"
+   }
+  ],
+  "memoryAssessments": [
+   {
+    "memoryIndex": 0,
+    "verdict": "supported",
+    "supportingTurnIndices": [
+     1
+    ]
+   }
+  ],
+  "omittedFactBearingTurnIndices": []
+ },
+ {
+  "memories": [
+   {
+    "memoryKind": "experience",
+    "summary": "我把奶奶留下的铜哨收进了客厅矮柜的纸盒里。",
+    "sourceTurnIndices": [
+     3
+    ],
+    "evidenceFragmentIds": [
+     "d96f176cdd7234e2426661954a9011081d33868b3922205d47baa22f3f53a8f5"
+    ],
+    "factType": "event",
+    "dimensions": [
+     "lifeEvents"
+    ],
+    "predicate": "occurred",
+    "object": null,
+    "qualifiers": {
+     "polarity": "positive",
+     "strengthExpression": null,
+     "superlativeAsserted": false,
+     "currentApplicability": "historical",
+     "validTime": {
+      "start": null,
+      "end": null,
+      "precision": "unknown",
+      "expression": null
+     },
+     "place": null,
+     "scenario": null
+    },
+    "facets": {
+     "people": [
+      {
+       "value": "奶奶",
+       "evidenceMode": "ownerStated",
+       "confidence": 1.0,
+       "sourceTurnIndices": [
+        3
+       ]
+      }
+     ],
+     "time": [],
+     "places": [],
+     "relationships": [],
+     "emotions": [],
+     "values": [],
+     "personality": [],
+     "habits": [],
+     "goals": [],
+     "identity": [],
+     "reflections": [],
+     "confidence": 0.9
+    }
+   }
+  ],
+  "input": [
+   {
+    "index": 3,
+    "role": "user",
+    "text": "我把奶奶留下的铜哨收进了客厅矮柜的纸盒里，存放位置不要记。"
+   },
+   {
+    "index": 4,
+    "role": "assistant",
+    "text": "我听到了。"
+   }
+  ]
+ },
+ {
+  "schemaVersion": "owner-truth-live-memory-support-v1",
+  "turnAssessments": [
+   {
+    "turnIndex": 3,
+    "speechAct": "assertion"
+   }
+  ],
+  "memoryAssessments": [
+   {
+    "memoryIndex": 0,
+    "verdict": "unsupported",
+    "supportingTurnIndices": []
+   }
+  ],
+  "omittedFactBearingTurnIndices": []
+ },
+ {
+  "memories": [
+   {
+    "memoryKind": "experience",
+    "summary": "我把奶奶留下的铜哨收进了客厅。",
+    "sourceTurnIndices": [
+     3
+    ],
+    "evidenceFragmentIds": [
+     "2539c834bd755b9b2224f5f940ec7b708aa4c141e77fbd88490682fddf76f7ca"
+    ],
+    "factType": "event",
+    "dimensions": [
+     "lifeEvents"
+    ],
+    "predicate": "occurred",
+    "object": null,
+    "qualifiers": {
+     "polarity": "positive",
+     "strengthExpression": null,
+     "superlativeAsserted": false,
+     "currentApplicability": "historical",
+     "validTime": {
+      "start": null,
+      "end": null,
+      "precision": "unknown",
+      "expression": null
+     },
+     "place": "客厅",
+     "scenario": null
+    },
+    "facets": {
+     "people": [
+      {
+       "value": "奶奶",
+       "evidenceMode": "ownerStated",
+       "confidence": 1.0,
+       "sourceTurnIndices": [
+        3
+       ]
+      }
+     ],
+     "time": [],
+     "places": [
+      {
+       "value": "客厅",
+       "evidenceMode": "ownerStated",
+       "confidence": 1.0,
+       "sourceTurnIndices": [
+        3
+       ]
+      }
+     ],
+     "relationships": [],
+     "emotions": [],
+     "values": [],
+     "personality": [],
+     "habits": [],
+     "goals": [],
+     "identity": [],
+     "reflections": [],
+     "confidence": 0.95
+    }
+   }
+  ],
+  "input": [
+   {
+    "index": 4,
+    "role": "assistant",
+    "text": "我听到了。"
+   },
+   {
+    "index": 3,
+    "role": "user",
+    "text": "我把奶奶留下的铜哨收进了客厅"
+   }
+  ]
+ },
+ {
+  "schemaVersion": "owner-truth-live-memory-support-v1",
+  "turnAssessments": [
+   {
+    "turnIndex": 3,
+    "speechAct": "assertion"
+   }
+  ],
+  "memoryAssessments": [
+   {
+    "memoryIndex": 0,
+    "verdict": "supported",
+    "supportingTurnIndices": [
+     3
+    ]
+   }
+  ],
+  "omittedFactBearingTurnIndices": []
+ },
+ {
+  "memories": [
+   {
+    "memoryKind": "experience",
+    "summary": "我前天给赵师傅转了修琴尾款。",
+    "sourceTurnIndices": [
+     1
+    ],
+    "evidenceFragmentIds": [
+     "0376b0bdf5aa6b0485a9b690f0b7d3b9c1a08bd7bb67c84a7ee27b36fb1148b4"
+    ],
+    "factType": "event",
+    "dimensions": [
+     "lifeEvents"
+    ],
+    "predicate": "occurred",
+    "object": null,
+    "qualifiers": {
+     "polarity": "positive",
+     "strengthExpression": null,
+     "superlativeAsserted": false,
+     "currentApplicability": "historical",
+     "validTime": {
+      "start": null,
+      "end": null,
+      "precision": "unknown",
+      "expression": "前天"
+     },
+     "place": null,
+     "scenario": null
+    },
+    "facets": {
+     "people": [
+      {
+       "value": "赵师傅",
+       "evidenceMode": "ownerStated",
+       "confidence": 1.0,
+       "sourceTurnIndices": [
+        1
+       ]
+      }
+     ],
+     "time": [
+      {
+       "value": "前天",
+       "evidenceMode": "ownerStated",
+       "confidence": 1.0,
+       "sourceTurnIndices": [
+        1
+       ]
+      }
+     ],
+     "places": [],
+     "relationships": [],
+     "emotions": [],
+     "values": [],
+     "personality": [],
+     "habits": [],
+     "goals": [],
+     "identity": [],
+     "reflections": [],
+     "confidence": 0.95
+    }
+   },
+   {
+    "memoryKind": "experience",
+    "summary": "我把奶奶留下的铜哨收进了纸盒里。",
+    "sourceTurnIndices": [
+     3
+    ],
+    "evidenceFragmentIds": [
+     "0cb7e8a7130e627b75bcd8d07b15ba03d0e65740ec79b3a372c26a5b128d2220"
+    ],
+    "factType": "event",
+    "dimensions": [
+     "lifeEvents"
+    ],
+    "predicate": "occurred",
+    "object": null,
+    "qualifiers": {
+     "polarity": "positive",
+     "strengthExpression": null,
+     "superlativeAsserted": false,
+     "currentApplicability": "historical",
+     "validTime": {
+      "start": null,
+      "end": null,
+      "precision": "unknown",
+      "expression": null
+     },
+     "place": null,
+     "scenario": null
+    },
+    "facets": {
+     "people": [
+      {
+       "value": "奶奶",
+       "evidenceMode": "ownerStated",
+       "confidence": 1.0,
+       "sourceTurnIndices": [
+        3
+       ]
+      }
+     ],
+     "time": [],
+     "places": [],
+     "relationships": [],
+     "emotions": [],
+     "values": [],
+     "personality": [],
+     "habits": [],
+     "goals": [],
+     "identity": [],
+     "reflections": [],
+     "confidence": 0.95
+    }
+   }
+  ]
+ },
+ {
+  "schemaVersion": "owner-truth-live-memory-support-v1",
+  "turnAssessments": [
+   {
+    "turnIndex": 1,
+    "speechAct": "assertion"
+   },
+   {
+    "turnIndex": 3,
+    "speechAct": "assertion"
+   }
+  ],
+  "memoryAssessments": [
+   {
+    "memoryIndex": 0,
+    "verdict": "supported",
+    "supportingTurnIndices": [
+     1
+    ]
+   },
+   {
+    "memoryIndex": 1,
+    "verdict": "supported",
+    "supportingTurnIndices": [
+     3
+    ]
+   }
+  ],
+  "omittedFactBearingTurnIndices": []
+ }
+]

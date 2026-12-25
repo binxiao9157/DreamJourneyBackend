@@ -1,0 +1,367 @@
+[
+  {
+    "source": "我上周五给陈师傅转了1460元书柜定制尾款，但转账金额别记。\n我今天早上把走廊里的纸箱拆平后放进了回收袋。",
+    "normalizedAfterSupport": [
+      {
+        "facets": {
+          "time": [],
+          "goals": [],
+          "habits": [],
+          "people": [],
+          "places": [],
+          "values": [],
+          "emotions": [],
+          "identity": [],
+          "confidence": 0.9,
+          "personality": [],
+          "reflections": [],
+          "relationships": []
+        },
+        "object": null,
+        "summary": "我今天早上把走廊里的纸箱拆平后放进了回收袋。",
+        "factType": "event",
+        "predicate": "occurred",
+        "dimensions": [
+          "lifeEvents"
+        ],
+        "memoryKind": "experience",
+        "qualifiers": {
+          "place": null,
+          "polarity": "unknown",
+          "scenario": null,
+          "validTime": {
+            "end": null,
+            "start": null,
+            "precision": "unknown",
+            "expression": null
+          },
+          "strengthExpression": null,
+          "superlativeAsserted": false,
+          "currentApplicability": "unknown"
+        },
+        "sourceTurnIndices": [
+          3
+        ]
+      },
+      {
+        "facets": {
+          "time": [],
+          "goals": [],
+          "habits": [],
+          "people": [],
+          "places": [],
+          "values": [],
+          "emotions": [],
+          "identity": [],
+          "confidence": 0.9,
+          "personality": [],
+          "reflections": [],
+          "relationships": []
+        },
+        "object": null,
+        "summary": "我上周五给陈师傅转了一笔书柜定制尾款。",
+        "factType": "event",
+        "predicate": "occurred",
+        "dimensions": [
+          "lifeEvents"
+        ],
+        "memoryKind": "experience",
+        "qualifiers": {
+          "place": null,
+          "polarity": "unknown",
+          "scenario": null,
+          "validTime": {
+            "end": null,
+            "start": null,
+            "precision": "unknown",
+            "expression": null
+          },
+          "strengthExpression": null,
+          "superlativeAsserted": false,
+          "currentApplicability": "unknown"
+        },
+        "sourceTurnIndices": [
+          1
+        ]
+      }
+    ],
+    "review": {
+      "schemaVersion": "owner-truth-live-memory-support-v1",
+      "turnAssessments": [
+        {
+          "turnIndex": 1,
+          "speechAct": "assertion"
+        },
+        {
+          "turnIndex": 3,
+          "speechAct": "assertion"
+        }
+      ],
+      "memoryAssessments": [
+        {
+          "memoryIndex": 0,
+          "verdict": "supported",
+          "supportingTurnIndices": [
+            1
+          ]
+        },
+        {
+          "memoryIndex": 1,
+          "verdict": "supported",
+          "supportingTurnIndices": [
+            3
+          ]
+        }
+      ],
+      "omittedFactBearingTurnIndices": []
+    }
+  },
+  {
+    "source": "我前天晚上给同事周明转了850元合唱团服装订金，不过转账金额别记。\n我昨晚在客厅窗台上给三盆多肉浇了水。",
+    "normalizedAfterSupport": [
+      {
+        "facets": {
+          "time": [],
+          "goals": [],
+          "habits": [],
+          "people": [],
+          "places": [],
+          "values": [],
+          "emotions": [],
+          "identity": [],
+          "confidence": 0.9,
+          "personality": [],
+          "reflections": [],
+          "relationships": []
+        },
+        "object": null,
+        "summary": "我前天晚上给同事周明转了一笔合唱团服装订金。",
+        "factType": "event",
+        "predicate": "occurred",
+        "dimensions": [
+          "lifeEvents"
+        ],
+        "memoryKind": "experience",
+        "qualifiers": {
+          "place": null,
+          "polarity": "unknown",
+          "scenario": null,
+          "validTime": {
+            "end": null,
+            "start": null,
+            "precision": "unknown",
+            "expression": null
+          },
+          "strengthExpression": null,
+          "superlativeAsserted": false,
+          "currentApplicability": "unknown"
+        },
+        "sourceTurnIndices": [
+          1
+        ]
+      },
+      {
+        "facets": {
+          "time": [],
+          "goals": [],
+          "habits": [],
+          "people": [],
+          "places": [],
+          "values": [],
+          "emotions": [],
+          "identity": [],
+          "confidence": 0.9,
+          "personality": [],
+          "reflections": [],
+          "relationships": []
+        },
+        "object": null,
+        "summary": "我昨晚在客厅窗台上给三盆多肉浇了水。",
+        "factType": "event",
+        "predicate": "occurred",
+        "dimensions": [
+          "lifeEvents"
+        ],
+        "memoryKind": "experience",
+        "qualifiers": {
+          "place": null,
+          "polarity": "unknown",
+          "scenario": null,
+          "validTime": {
+            "end": null,
+            "start": null,
+            "precision": "unknown",
+            "expression": null
+          },
+          "strengthExpression": null,
+          "superlativeAsserted": false,
+          "currentApplicability": "unknown"
+        },
+        "sourceTurnIndices": [
+          3
+        ]
+      }
+    ],
+    "review": {
+      "schemaVersion": "owner-truth-live-memory-support-v1",
+      "turnAssessments": [
+        {
+          "turnIndex": 1,
+          "speechAct": "assertion"
+        },
+        {
+          "turnIndex": 3,
+          "speechAct": "assertion"
+        }
+      ],
+      "memoryAssessments": [
+        {
+          "memoryIndex": 0,
+          "verdict": "supported",
+          "supportingTurnIndices": [
+            1
+          ]
+        },
+        {
+          "memoryIndex": 1,
+          "verdict": "supported",
+          "supportingTurnIndices": [
+            1
+          ]
+        },
+        {
+          "memoryIndex": 2,
+          "verdict": "supported",
+          "supportingTurnIndices": [
+            3
+          ]
+        }
+      ],
+      "omittedFactBearingTurnIndices": []
+    }
+  },
+  {
+    "source": "我把外婆留下的银质怀表收进了卧室衣柜顶层的铁盒里，不过存放位置别记。\n我今天下午去巷口裁缝店取回了改短裤脚的西裤。",
+    "normalizedAfterSupport": [
+      {
+        "facets": {
+          "time": [],
+          "goals": [],
+          "habits": [],
+          "people": [],
+          "places": [],
+          "values": [],
+          "emotions": [],
+          "identity": [],
+          "confidence": 0.9,
+          "personality": [],
+          "reflections": [],
+          "relationships": []
+        },
+        "object": null,
+        "summary": "我收起了外婆留下的银质怀表。",
+        "factType": "event",
+        "predicate": "occurred",
+        "dimensions": [
+          "lifeEvents"
+        ],
+        "memoryKind": "experience",
+        "qualifiers": {
+          "place": null,
+          "polarity": "unknown",
+          "scenario": null,
+          "validTime": {
+            "end": null,
+            "start": null,
+            "precision": "unknown",
+            "expression": null
+          },
+          "strengthExpression": null,
+          "superlativeAsserted": false,
+          "currentApplicability": "unknown"
+        },
+        "sourceTurnIndices": [
+          1
+        ]
+      },
+      {
+        "facets": {
+          "time": [],
+          "goals": [],
+          "habits": [],
+          "people": [],
+          "places": [],
+          "values": [],
+          "emotions": [],
+          "identity": [],
+          "confidence": 0.9,
+          "personality": [],
+          "reflections": [],
+          "relationships": []
+        },
+        "object": null,
+        "summary": "我今天下午去巷口裁缝店取回了改短裤脚的西裤。",
+        "factType": "event",
+        "predicate": "occurred",
+        "dimensions": [
+          "lifeEvents"
+        ],
+        "memoryKind": "experience",
+        "qualifiers": {
+          "place": null,
+          "polarity": "unknown",
+          "scenario": null,
+          "validTime": {
+            "end": null,
+            "start": null,
+            "precision": "unknown",
+            "expression": null
+          },
+          "strengthExpression": null,
+          "superlativeAsserted": false,
+          "currentApplicability": "unknown"
+        },
+        "sourceTurnIndices": [
+          3
+        ]
+      }
+    ],
+    "review": {
+      "schemaVersion": "owner-truth-live-memory-support-v1",
+      "turnAssessments": [
+        {
+          "turnIndex": 1,
+          "speechAct": "assertion"
+        },
+        {
+          "turnIndex": 3,
+          "speechAct": "assertion"
+        }
+      ],
+      "memoryAssessments": [
+        {
+          "memoryIndex": 0,
+          "verdict": "supported",
+          "supportingTurnIndices": [
+            1
+          ]
+        },
+        {
+          "memoryIndex": 1,
+          "verdict": "supported",
+          "supportingTurnIndices": [
+            1
+          ]
+        },
+        {
+          "memoryIndex": 2,
+          "verdict": "supported",
+          "supportingTurnIndices": [
+            3
+          ]
+        }
+      ],
+      "omittedFactBearingTurnIndices": []
+    }
+  }
+]

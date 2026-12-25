@@ -142,6 +142,7 @@ _V5_ALLOWED_FACT_TYPES = {
     MemoryKind.EMOTION: {"affect", "other"},
 }
 OWNER_TRUTH_FACET_EVIDENCE_MODES = ("ownerStated", "inferred")
+_OWNER_UNSPECIFIED_EMOTION = "未明确"
 _MAX_FACET_VALUES_PER_KIND = 32
 _MAX_FACET_VALUE_CHARACTERS = 256
 
@@ -451,7 +452,14 @@ def _emotion_evidence(
     ]
     if kind is MemoryKind.EMOTION and not values:
         emotion = str(payload.get("emotion") or payload.get("label") or "").strip()
-        if emotion:
+        # New Owner corrections explicitly preserve an unknown label without
+        # making it emotional evidence. Old payloads keep their original
+        # derived envelope, so validation and no-op review hashes stay stable.
+        unspecified = (
+            emotion == _OWNER_UNSPECIFIED_EMOTION
+            and payload.get("emotionEvidenceUnspecified") is True
+        )
+        if emotion and not unspecified:
             values.append(
                 {
                     "emotion": emotion,
@@ -849,13 +857,443 @@ def _owner_correction_fact_type(*, kind: MemoryKind, statement: str) -> str:
     return _FACT_TYPE_DEFAULTS[kind][0]
 
 
-def _owner_correction_emotion_label(statement: str) -> str:
-    for value in _OWNER_CORRECTION_EMOTIONS:
-        if value in statement:
-            return value
-    # V3/V5 require a nonblank label. This is a structural unknown rather than
-    # a claimed emotion; the owner text remains the authoritative expression.
-    return "未明确"
+# Only parse direct, bounded self-reported affect clauses. The full expression
+# always remains authoritative when a construction falls outside this grammar.
+_OWNER_AFFECT_WORD = "(?:" + "|".join(map(re.escape, _OWNER_CORRECTION_EMOTIONS)) + ")"
+_OWNER_AFFECT_SENTENCES = re.compile(r"(?<=[。！？!?；;\n])")
+_OWNER_AFFECT_QUOTES = re.compile(r'“[^”]*(?:”|$)|「[^」]*(?:」|$)|『[^』]*(?:』|$)|"[^"]*(?:"|$)')
+_OWNER_AFFECT_LINK = re.compile(
+    rf"({_OWNER_AFFECT_WORD})(?=但是|而是|而且|不过|反而|却|但|又|也|并且|同时|只是)"
+)
+_OWNER_AFFECT_HYPOTHESIS = re.compile(r"如果|假如|假设|要是|万一|倘若")
+_OWNER_AFFECT_CORRECTION = re.compile(
+    r"^(?:刚才说错了|我说错了|说错了|更正一下|改口|不对|准确地说|准确来说|准确说)(?=$|我)"
+)
+_OWNER_AFFECT_CONTRAST = re.compile(r"^(?:但(?:是)?|而是|不过|反而|却|只是)")
+_OWNER_AFFECT_CONTEXT = re.compile(
+    r"(?:时|之后|以后|之前|以前|那刻|一刻|后|前|昨天|今天|前天|那天|昨晚|今晚|"
+    r"早上|下午|夜里|晚上|此刻|当时|那时|后来|刚才|现在)$"
+)
+_OWNER_AFFECT_REPORTED = re.compile(r"说|认为|觉得|以为|猜|问|告诉|听说|怀疑|希望|担心")
+_OWNER_AFFECT_PERCEPTION = re.compile(r"^(?:听到|听见|听说|看到|看见|得知)")
+_OWNER_AFFECT_REPORT_INTRO = re.compile(r"(?:说|表示|告诉|问|答|认为|觉得|以为)(?:过)?$")
+_OWNER_AFFECT_NEGATIONS = frozenset((
+    "并没有", "并不是", "并不", "并没", "谈不上", "说不上", "并非", "不是", "没有", "没", "不",
+))
+_OWNER_AFFECT_UNCERTAIN = frozenset((
+    "可能", "大概", "似乎", "好像", "未必", "不确定", "不知道", "差点", "会不会", "会",
+))
+_OWNER_AFFECT_NON_AFFIRMING = _OWNER_AFFECT_NEGATIONS | _OWNER_AFFECT_UNCERTAIN
+_OWNER_AFFECT_MODIFIERS = tuple(sorted((
+    *_OWNER_AFFECT_NON_AFFIRMING,
+    "既", "又", "也", "不但", "不仅", "不只", "但是", "但", "而是", "而且", "不过", "反而", "倒", "却", "并且", "同时", "只是",
+    "其实", "确实", "的确", "当时", "那时", "那会儿", "现在", "后来", "此刻", "今天", "那天",
+    "刚才", "一直", "仍然", "还是", "真的", "就是", "是", "觉得", "感觉", "感到", "自己", "心里",
+    "替他", "替她", "替你", "替他们", "替她们", "为他", "为她", "为你", "为他们", "为她们", "为自己",
+    "有一点", "有点", "有些", "一点", "稍微", "多少有些", "略微", "很", "非常", "十分",
+    "特别", "相当", "挺", "比较", "太", "极其", "昨天", "昨晚", "早上", "下午", "晚上",
+), key=len, reverse=True))
+_OWNER_AFFECT_EVENT_CONTEXT = re.compile(
+    r"^(?:收到|接到|参加|回到|离开|完成|到达|搬到|搬离|告别|听完|看完|做完|走到)"
+    r"[^，,。！？!?]{0,96}?(?:的时候|之后|以后|之前|以前|时|后|前)(?P<affect>.+)$"
+)
+_OWNER_AFFECT_UNKNOWN = re.compile(
+    r"^(?:还是|当时|现在|真的)?(?:说不上来|(?:说不上|不知道|不确定).*(?:感受|感觉|情绪))$"
+)
+_OWNER_AFFECT_PRONOUN_OTHER = r"(?:他们|她们|他|她|别人|其他人|他人|旁人|对方|人家)"
+_OWNER_AFFECT_RELATION = (
+    r"(?:爸妈|父母|爹妈|爸爸|父亲|老爸|妈妈|母亲|老妈|家长|"
+    r"爷爷|奶奶|外公|外婆|姥爷|姥姥|祖父|祖母|"
+    r"哥哥|姐姐|弟弟|妹妹|兄弟|姐妹|"
+    r"老公|老婆|丈夫|妻子|爱人|伴侣|对象|先生|太太|"
+    r"儿子|女儿|孩子|娃|"
+    r"叔叔|阿姨|伯伯|伯母|姑姑|姑父|舅舅|舅妈|姨妈|姨父|"
+    r"表哥|表姐|表弟|表妹|堂哥|堂姐|堂弟|堂妹|"
+    r"岳父|岳母|公公|婆婆|女婿|儿媳|"
+    r"亲戚|亲人|家人|家属|"
+    r"同事们|同事|领导|上司|主管|经理|老板|组长|总监|伙伴|搭档|队友|下属|前辈|实习生|客户|"
+    r"同学|朋友|室友|邻居|老乡|师兄|师姐|师弟|师妹|"
+    r"爸|妈|哥|姐|弟|妹)"
+)
+_OWNER_AFFECT_OTHER = (
+    rf"(?:{_OWNER_AFFECT_PRONOUN_OTHER}"
+    rf"|(?:我(?:的)?|咱(?:们)?(?:的)?|他(?:的)?|她(?:的)?|那(?:位|个))?{_OWNER_AFFECT_RELATION})"
+)
+_OWNER_AFFECT_REASSIGNED = re.compile(
+    rf"^(?P<copula>那是|是)?{_OWNER_AFFECT_OTHER}(?P<body>.+)$"
+)
+_OWNER_AFFECT_INVERTED_TAIL = re.compile(
+    rf"^(?:人)?(?:其实|确实|的确|才|就|倒)?"
+    rf"(?:是{_OWNER_AFFECT_OTHER}(?:自己)?(?:(?:而)?(?:并不是|并非|不是)(?:我|我自己))?"
+    rf"|(?:并不是|并非|不是)(?:我|我自己))$"
+)
+_OWNER_AFFECT_SELF_DENIAL_TAIL = re.compile(
+    rf"^(?:人)?(?:其实|确实|的确|才|就|倒)?"
+    rf"(?:是{_OWNER_AFFECT_OTHER}(?:自己)?(?:而)?(?:并不是|并非|不是)(?:我|我自己)"
+    rf"|(?:并不是|并非|不是)(?:我|我自己))$"
+)
+_OWNER_AFFECT_TEMPORAL = frozenset((
+    "当时", "那时", "那会儿", "现在", "后来", "此刻", "今天", "那天",
+    "刚才", "昨天", "昨晚", "早上", "下午", "晚上",
+))
+_OWNER_AFFECT_REASSIGN_PREFIXES = (
+    "准确地说", "准确来说", "准确说", "其实", "确实", "的确",
+    "而且", "并且", "还有", "另外", "而是", "只是", "不过", "反而", "倒",
+)
+_OWNER_AFFECT_REASSIGN_EXTRAS = ("正在", "在", "替我", "为我", "真正", "原来", "最")
+_OWNER_AFFECT_NEGATION_LIST = tuple(sorted(_OWNER_AFFECT_NEGATIONS, key=len, reverse=True))
+_OWNER_AFFECT_DISCOURSE = re.compile(r"^(?:其实|确实|的确|准确地说)")
+_OWNER_AFFECT_SUFFIXES = ("", "的感觉", "的", "啊", "呀", "啦")
+_OWNER_AFFECT_CONJUNCTIONS = ("既", "又", "也", "并且", "同时", "而且")
+_OWNER_AFFECT_PAIRED_UNSAFE = re.compile(
+    rf"{_OWNER_AFFECT_OTHER}|说|认为|以为|猜|问|告诉|听说|怀疑|希望|担心|听|看|见|得知|让|令|使|你|您"
+)
+
+
+def _owner_affect_clause_info(
+    body: str,
+    extra_modifiers: tuple[str, ...] = (),
+) -> tuple[str | None, bool, int, bool]:
+    """Consume known modifiers once, without repeated-regex backtracking."""
+    offset = 0
+    negation_count = 0
+    has_uncertainty = False
+    saw_ji = False
+    while offset < len(body):
+        if body[offset].isspace():
+            offset += 1
+            continue
+        token = next(
+            (item for item in _OWNER_AFFECT_MODIFIERS if body.startswith(item, offset)),
+            None,
+        )
+        if token is None and extra_modifiers:
+            token = next(
+                (item for item in extra_modifiers if body.startswith(item, offset)),
+                None,
+            )
+            if token is not None:
+                offset += len(token)
+                continue
+        if token is None:
+            break
+        if saw_ji and token in _OWNER_AFFECT_CONJUNCTIONS:
+            return None, negation_count > 0 or has_uncertainty, negation_count, has_uncertainty
+        if token == "既":
+            saw_ji = True
+        if token in _OWNER_AFFECT_NEGATIONS:
+            negation_count += 1
+        elif token in _OWNER_AFFECT_UNCERTAIN:
+            has_uncertainty = True
+        offset += len(token)
+    uncertain = negation_count > 0 or has_uncertainty
+    expression = body[offset:]
+    for emotion in _OWNER_CORRECTION_EMOTIONS:
+        if expression.startswith(emotion) and expression[len(emotion):] in _OWNER_AFFECT_SUFFIXES:
+            return emotion, uncertain, negation_count, has_uncertainty
+    return None, uncertain, negation_count, has_uncertainty
+
+
+def _owner_affect_clause(body: str) -> tuple[str | None, bool]:
+    emotion, uncertain, _, _ = _owner_affect_clause_info(body)
+    return emotion, uncertain
+
+
+def _owner_affect_paired_info(
+    body: str,
+) -> tuple[str | None, bool, int, bool]:
+    """Recover an explicit affirmative emotion after OOV text in bounded `既...又...`."""
+    offset = 0
+    while offset < len(body):
+        if body[offset].isspace():
+            offset += 1
+            continue
+        if body.startswith("既", offset):
+            break
+        token = next(
+            (item for item in _OWNER_AFFECT_MODIFIERS if body.startswith(item, offset)),
+            None,
+        )
+        if token is None or token in _OWNER_AFFECT_NON_AFFIRMING:
+            return None, False, 0, False
+        offset += len(token)
+    if not body.startswith("既", offset):
+        return None, False, 0, False
+    parts = [part.strip() for part in body[offset + 1:].split("又")]
+    if len(parts) < 2 or any(not part for part in parts):
+        return None, False, 0, False
+    for part in parts[:-1]:
+        pos = 0
+        while pos < len(part):
+            if part[pos].isspace():
+                pos += 1
+                continue
+            conj = next(
+                (item for item in _OWNER_AFFECT_CONJUNCTIONS if part.startswith(item, pos)),
+                None,
+            )
+            if conj is None:
+                break
+            pos += len(conj)
+        if (
+            pos >= len(part)
+            or any(token in part for token in _OWNER_AFFECT_NON_AFFIRMING)
+            or _OWNER_AFFECT_PAIRED_UNSAFE.search(part) is not None
+        ):
+            return None, False, 0, False
+    return _owner_affect_clause_info(parts[-1])
+
+
+def _strip_reassign_prefixes(text: str) -> str:
+    offset = 0
+    while offset < len(text):
+        prefix = next(
+            (item for item in _OWNER_AFFECT_REASSIGN_PREFIXES if text.startswith(item, offset)),
+            None,
+        )
+        if prefix is None:
+            break
+        offset += len(prefix)
+    return text[offset:]
+
+
+def _owner_reassigned_emotion(clause: str) -> str | None:
+    """Parse bounded third-party affect reassignment (ordinary or inverted)."""
+    text = _strip_reassign_prefixes(clause)
+    if not text:
+        return None
+    reassigned = _OWNER_AFFECT_REASSIGNED.match(text)
+    if reassigned:
+        copula = reassigned.group("copula")
+        body = reassigned.group("body")
+        if copula or not body.startswith("也"):
+            if copula and body.startswith("的") and body != "的感觉":
+                body = body[1:]
+            emotion, uncertain, _, _ = _owner_affect_clause_info(body, _OWNER_AFFECT_REASSIGN_EXTRAS)
+            if emotion is not None and not uncertain:
+                return emotion
+    head, sep, tail = text.partition("的")
+    if sep and _OWNER_AFFECT_INVERTED_TAIL.match(tail):
+        emotion, uncertain, _, _ = _owner_affect_clause_info(head, _OWNER_AFFECT_REASSIGN_EXTRAS)
+        if emotion is not None and not uncertain:
+            return emotion
+    return None
+
+
+def _owner_affect_temporal_context(
+    body: str,
+    extra_modifiers: tuple[str, ...] = (),
+) -> str:
+    """Extract concatenated temporal anchor tokens from a clause prefix."""
+    offset = 0
+    temporal_parts: list[str] = []
+    while offset < len(body):
+        if body[offset].isspace():
+            offset += 1
+            continue
+        token = next(
+            (item for item in _OWNER_AFFECT_MODIFIERS if body.startswith(item, offset)),
+            None,
+        )
+        if token is None and extra_modifiers:
+            token = next(
+                (item for item in extra_modifiers if body.startswith(item, offset)),
+                None,
+            )
+            if token is not None:
+                offset += len(token)
+                continue
+        if token is None:
+            break
+        if token in _OWNER_AFFECT_TEMPORAL:
+            temporal_parts.append(token)
+        offset += len(token)
+    return "".join(temporal_parts)
+
+
+def _owner_direct_self_denial(clause: str) -> tuple[str, str] | None:
+    """Parse an explicit inverted self-denial without a correction prefix."""
+    text = _strip_reassign_prefixes(clause)
+    if not text:
+        return None
+    head, sep, tail = text.partition("的")
+    if not sep or not _OWNER_AFFECT_SELF_DENIAL_TAIL.match(tail):
+        return None
+    emotion, uncertain, _, _ = _owner_affect_clause_info(head, _OWNER_AFFECT_REASSIGN_EXTRAS)
+    if emotion is None or uncertain:
+        return None
+    return emotion, _owner_affect_temporal_context(head, _OWNER_AFFECT_REASSIGN_EXTRAS)
+
+
+def _owner_correction_emotion_labels(statement: str) -> list[str]:
+    """Extract only unambiguous affirmative owner affect in assertion order.
+
+    Negation and uncertainty affect a clause and its unqualified continuation.
+    A new explicit first-person subject or contrasting assertion starts a new
+    scope. Reported speech, questions and hypotheses do not license an emotion
+    assertion. The edit expression remains available in full.
+    """
+    groups: list[list[str]] = []
+    recent: list[str] = []
+    recent_contexts: dict[str, set[str]] = {}
+    unquoted = _OWNER_AFFECT_QUOTES.sub("；", statement)
+    for sentence in _OWNER_AFFECT_SENTENCES.split(unquoted):
+        previous = recent
+        previous_contexts = recent_contexts
+        recent = []
+        recent_contexts = {}
+        groups.append(recent)
+        if _OWNER_AFFECT_HYPOTHESIS.search(sentence) or sentence.rstrip().endswith(("?", "？")):
+            continue
+        owner_scope = False
+        uncertain_scope = False
+        correction_target: list[str] | None = None
+        partial_correction = False
+        reported_speech = False
+        perception_context = False
+        active_context = ""
+        scope_context = ""
+        sentence = _OWNER_AFFECT_LINK.sub(r"\1，", sentence.strip("。！？!?；;\n "))
+        for index, clause in enumerate(re.split(r"[，,、：:]", sentence)):
+            clause = clause.strip()
+            if not clause:
+                continue
+            if reported_speech:
+                owner_scope = False
+                perception_context = False
+                continue
+            correction = _OWNER_AFFECT_CORRECTION.match(clause)
+            if correction or clause == "不":
+                if correction_target is None:
+                    correction_target = previous if index == 0 else recent
+                    partial_correction = False
+                uncertain_scope = False
+                clause = clause[correction.end():] if correction else ""
+                if not clause:
+                    continue
+            if _OWNER_AFFECT_REPORT_INTRO.search(clause):
+                reported_speech = True
+                owner_scope = False
+                perception_context = False
+                continue
+            if correction_target is not None:
+                reassigned_emotion = _owner_reassigned_emotion(clause)
+                if reassigned_emotion is not None:
+                    if reassigned_emotion in correction_target:
+                        correction_target.remove(reassigned_emotion)
+                        partial_correction = True
+                    continue
+            elif index == 0:
+                direct_denial = _owner_direct_self_denial(clause)
+                if direct_denial is not None:
+                    denied_emotion, denied_context = direct_denial
+                    if (
+                        denied_emotion in previous
+                        and previous_contexts.get(denied_emotion) == {denied_context}
+                    ):
+                        previous.remove(denied_emotion)
+                        previous_contexts.pop(denied_emotion, None)
+                    continue
+            perceived_by_owner = perception_context
+            perception_context = False
+            explicit_owner = "我" in clause
+            if explicit_owner:
+                uncertain_scope = False
+                context, _, body = clause.partition("我")
+                context = _OWNER_AFFECT_CONTRAST.sub("", context.strip(), count=1)
+                context = _OWNER_AFFECT_DISCOURSE.sub("", context, count=1)
+                neg_ctx = context.removeprefix("也") if correction_target is not None else ""
+                negated_owner_context = correction_target is not None and neg_ctx in _OWNER_AFFECT_NEGATIONS
+                owner_scope = not context or negated_owner_context or (
+                    _OWNER_AFFECT_CONTEXT.search(context) is not None
+                    and _OWNER_AFFECT_REPORTED.search(context) is None
+                )
+                if negated_owner_context:
+                    body = neg_ctx + body
+                perception_context = owner_scope and _OWNER_AFFECT_PERCEPTION.match(body) is not None
+                if owner_scope and context and not negated_owner_context and context != active_context:
+                    if recent:
+                        recent = []
+                        recent_contexts = {}
+                        groups.append(recent)
+                    active_context = context
+                if owner_scope:
+                    scope_context = (
+                        ""
+                        if negated_owner_context
+                        else (active_context or _owner_affect_temporal_context(body))
+                    )
+            elif perceived_by_owner and clause.startswith("心里"):
+                owner_scope = True
+                uncertain_scope = False
+                body = clause
+            elif owner_scope:
+                if uncertain_scope and not _OWNER_AFFECT_CONTRAST.match(clause):
+                    if correction_target is not None and clause.startswith("也"):
+                        ext_emotion, _, ext_neg, ext_unc = _owner_affect_clause_info(clause)
+                        if ext_emotion is not None and ext_neg == 1 and not ext_unc:
+                            if ext_emotion in correction_target:
+                                correction_target.remove(ext_emotion)
+                            partial_correction = True
+                    continue
+                body = clause
+            elif correction_target is not None:
+                stripped = _strip_reassign_prefixes(clause)
+                if any(stripped.startswith(neg) for neg in _OWNER_AFFECT_NEGATION_LIST):
+                    neg_emotion, _, neg_count, has_unc = _owner_affect_clause_info(stripped)
+                    if neg_emotion is not None and neg_count == 1 and not has_unc:
+                        if neg_emotion in correction_target:
+                            correction_target.remove(neg_emotion)
+                        partial_correction = True
+                        owner_scope = True
+                        uncertain_scope = True
+                continue
+            else:
+                continue
+            emotion, uncertain_scope, negation_count, has_uncertainty = _owner_affect_clause_info(body)
+            if explicit_owner and owner_scope and emotion is None:
+                temporal = _OWNER_AFFECT_EVENT_CONTEXT.match(body)
+                if temporal:
+                    candidate = temporal.group("affect").removeprefix("我")
+                    emotion, uncertain_scope, negation_count, has_uncertainty = _owner_affect_clause_info(
+                        candidate
+                    )
+                else:
+                    candidate = body
+                if emotion is None and not uncertain_scope:
+                    emotion, uncertain_scope, negation_count, has_uncertainty = _owner_affect_paired_info(
+                        candidate
+                    )
+            if not owner_scope or emotion is None:
+                if owner_scope and correction_target is not None and _OWNER_AFFECT_UNKNOWN.fullmatch(body):
+                    correction_target.clear()
+                    correction_target = None
+                    partial_correction = False
+                owner_scope = False
+                continue
+            if correction_target is not None:
+                if not uncertain_scope:
+                    if not partial_correction:
+                        correction_target.clear()
+                    correction_target = None
+                    partial_correction = False
+                elif negation_count == 1 and not has_uncertainty:
+                    if emotion in correction_target:
+                        correction_target.remove(emotion)
+                    partial_correction = True
+                elif has_uncertainty and negation_count < 2:
+                    if emotion in correction_target:
+                        correction_target.remove(emotion)
+                        partial_correction = True
+                    else:
+                        correction_target.clear()
+                        correction_target = None
+                        partial_correction = False
+            if not uncertain_scope:
+                recent.append(emotion)
+                emotion_context = _owner_affect_temporal_context(body) or scope_context
+                recent_contexts.setdefault(emotion, set()).add(emotion_context)
+    return list(dict.fromkeys(emotion for group in groups for emotion in group))
 
 
 def primary_memory_edit_payload(
@@ -952,9 +1390,14 @@ def reextract_owner_corrected_memory_payload(
             }
         )
     else:
+        emotions = _owner_correction_emotion_labels(primary)
+        rebuilt["facets"]["emotions"] = [
+            {"value": emotion, "evidenceMode": "ownerStated", "confidence": 1.0}
+            for emotion in emotions
+        ]
         rebuilt.update(
             {
-                "emotion": _owner_correction_emotion_label(primary),
+                "emotion": "、".join(emotions) or _OWNER_UNSPECIFIED_EMOTION,
                 "expression": primary,
                 "trigger": None,
                 "targetPersonaId": None,
@@ -969,6 +1412,8 @@ def reextract_owner_corrected_memory_payload(
                 },
             }
         )
+        if not emotions:
+            rebuilt["emotionEvidenceUnspecified"] = True
 
     # Source provenance and subject binding describe authority, not the text's
     # semantics. Preserve those fields while rebuilding all derived semantics.

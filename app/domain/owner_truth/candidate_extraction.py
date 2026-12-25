@@ -136,6 +136,7 @@ class CandidateProposal:
     review_mode: CandidateReviewMode
     payload_schema_version: str = OWNER_TRUTH_SCHEMA_VERSION
     correction_of_memory_version_id: str | None = None
+    evidence_spans: tuple[CandidateEvidenceSpan, ...] = ()
 
     def __post_init__(self) -> None:
         try:
@@ -148,6 +149,18 @@ class CandidateProposal:
             raise OwnerTruthCandidateExtractionContractError("candidate enum value is not supported") from exc
         if not isinstance(self.evidence_span, CandidateEvidenceSpan):
             raise OwnerTruthCandidateExtractionContractError("candidate evidence span is required")
+        if not isinstance(self.evidence_spans, tuple):
+            raise OwnerTruthCandidateExtractionContractError("candidate evidence spans must be a tuple")
+        previous_end = self.evidence_span.start
+        for span in self.evidence_spans:
+            if (
+                not isinstance(span, CandidateEvidenceSpan)
+                or type(span.start) is not int
+                or type(span.end) is not int
+                or not previous_end <= span.start < span.end <= self.evidence_span.end
+            ):
+                raise OwnerTruthCandidateExtractionContractError("candidate evidence spans must be ordered, disjoint and contained")
+            previous_end = span.end
         object.__setattr__(self, "content", _normalized_mapping(self.content, field="candidate content"))
         object.__setattr__(
             self,
@@ -182,18 +195,21 @@ class CandidateProposal:
         source_ref: SourceRef,
     ) -> "OwnerTruthCandidateProposalWriteRecord":
         normalized_extraction_id = str(UUID(extraction_id))
-        evidence_ref = {
-            "sourceId": source_ref.source_id,
-            "sourceVersion": source_ref.source_version,
-            "span": self.evidence_span.public_contract(),
-        }
+        evidence_refs = [
+            {
+                "sourceId": source_ref.source_id,
+                "sourceVersion": source_ref.source_version,
+                "span": span.public_contract(),
+            }
+            for span in (self.evidence_spans or (self.evidence_span,))
+        ]
         proposal_body = {
             "candidateKind": self.memory_kind.value,
             "content": dict(self.content),
             "contentSchemaVersion": self.payload_schema_version,
             "confidence": self.confidence,
             "epistemicStatus": self.epistemic_status.value,
-            "evidenceRefs": [evidence_ref],
+            "evidenceRefs": evidence_refs,
             "perspectiveType": self.perspective_type.value,
             "reviewMode": self.review_mode.value,
             "sensitivity": self.sensitivity.value,

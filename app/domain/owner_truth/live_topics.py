@@ -12,6 +12,22 @@ from typing import Mapping, Any, Sequence
 from uuid import UUID, uuid5
 
 SCHEMA = 'owner-truth-live-theme-v1'
+_THEME_EVIDENCE_PROOF_SCHEMA = 'owner-truth-theme-evidence-proof-v1'
+_THEME_EVIDENCE_PROOF_KEYS = frozenset({
+    'schema',
+    'supportProofHash',
+    'contentHash',
+    'sourceEvidence',
+    'evidence',
+    'proofHash',
+})
+_THEME_EVIDENCE_REF_KEYS = frozenset({
+    'evidenceId',
+    'turnIndex',
+    'start',
+    'end',
+    'textHash',
+})
 _NS = UUID('68d9df39-1baf-4a1e-a0e7-154ef6cf5043')
 
 class LiveThemeConflict(ValueError):
@@ -19,6 +35,96 @@ class LiveThemeConflict(ValueError):
 
 def digest(value):
     return sha256(json.dumps(value,sort_keys=True,separators=(',',':'),ensure_ascii=False).encode()).hexdigest()
+
+def _is_sha256_hex(value):
+    return isinstance(value, str) and len(value) == 64 and all(c in '0123456789abcdef' for c in value)
+
+def _verify_theme_evidence_proof(*, memory, content_hash, support_proof_hash, ranges, evidence, turns_by_index):
+    raw_proof = memory['_themeEvidenceProof']
+    if type(raw_proof) is not dict or set(raw_proof.keys()) != _THEME_EVIDENCE_PROOF_KEYS:
+        raise LiveThemeConflict('themeEvidenceProofInvalid')
+    if raw_proof['schema'] != _THEME_EVIDENCE_PROOF_SCHEMA:
+        raise LiveThemeConflict('themeEvidenceProofSchemaMismatch')
+    proof_hash = raw_proof['proofHash']
+    if not _is_sha256_hex(proof_hash):
+        raise LiveThemeConflict('themeEvidenceProofInvalid')
+    payload = {k: v for k, v in raw_proof.items() if k != 'proofHash'}
+    if digest(payload) != proof_hash:
+        raise LiveThemeConflict('themeEvidenceProofHashMismatch')
+    if raw_proof['supportProofHash'] != support_proof_hash:
+        raise LiveThemeConflict('themeEvidenceProofSupportMismatch')
+    if raw_proof['contentHash'] != content_hash:
+        raise LiveThemeConflict('themeEvidenceProofContentMismatch')
+    if len(ranges) != 1 or len(evidence) != 1:
+        raise LiveThemeConflict('themeEvidenceProofSingleSourceRequired')
+    parent_ref = ranges[0]
+    source_ev = raw_proof['sourceEvidence']
+    sub_ev = raw_proof['evidence']
+    if (
+        type(source_ev) is not dict
+        or set(source_ev.keys()) != _THEME_EVIDENCE_REF_KEYS
+        or type(sub_ev) is not dict
+        or set(sub_ev.keys()) != _THEME_EVIDENCE_REF_KEYS
+    ):
+        raise LiveThemeConflict('themeEvidenceProofInvalid')
+    parent_index = parent_ref['turnIndex']
+    parent_start = parent_ref['start']
+    parent_end = parent_ref['end']
+    if (
+        type(source_ev['turnIndex']) is not int
+        or type(source_ev['start']) is not int
+        or type(source_ev['end']) is not int
+        or source_ev['turnIndex'] != parent_index
+        or source_ev['start'] != parent_start
+        or source_ev['end'] != parent_end
+        or source_ev['textHash'] != parent_ref['textHash']
+        or source_ev['evidenceId'] != parent_ref['evidenceId']
+    ):
+        raise LiveThemeConflict('themeEvidenceProofSourceMismatch')
+    sub_index = sub_ev['turnIndex']
+    sub_start = sub_ev['start']
+    sub_end = sub_ev['end']
+    if type(sub_index) is not int or type(sub_start) is not int or type(sub_end) is not int:
+        raise LiveThemeConflict('themeEvidenceProofInvalid')
+    if sub_index != parent_index:
+        raise LiveThemeConflict('themeEvidenceProofTurnMismatch')
+    turn = turns_by_index.get(sub_index)
+    if turn is None or turn.get('role') != 'user':
+        raise LiveThemeConflict('themeEvidenceProofOutsideOwnerSource')
+    turn_text = turn['text']
+    if turn_text[:parent_start].strip() or turn_text[parent_end:].strip():
+        raise LiveThemeConflict('themeEvidenceProofFullSourceRequired')
+    if not (parent_start == sub_start < sub_end < parent_end):
+        raise LiveThemeConflict('themeEvidenceProofRangeInvalid')
+    parent_text = turn_text[parent_start:parent_end]
+    sub_text = turn_text[sub_start:sub_end]
+    if not sub_text or parent_text[len(sub_text):len(sub_text) + 1] not in ('，', ','):
+        raise LiveThemeConflict('themeEvidenceProofRangeInvalid')
+    if turn_text.count(sub_text) != 1:
+        raise LiveThemeConflict('themeEvidenceProofRangeAmbiguous')
+    sub_text_hash = sha256(sub_text.encode()).hexdigest()
+    sub_eid = sha256(f'{sub_index}:{sub_start}:{sub_end}:{sub_text_hash}'.encode()).hexdigest()
+    if sub_ev['textHash'] != sub_text_hash or sub_ev['evidenceId'] != sub_eid:
+        raise LiveThemeConflict('themeEvidenceProofHashMismatch')
+    if (
+        memory.get('memoryKind') != 'experience'
+        or memory.get('factType') != 'event'
+        or memory.get('predicate') != 'occurred'
+        or memory.get('object') is not None
+    ):
+        raise LiveThemeConflict('themeEvidenceProofMemoryMismatch')
+    summary = memory.get('summary')
+    if not isinstance(summary, str) or summary.strip() not in (sub_text, sub_text + '。', sub_text + '.'):
+        raise LiveThemeConflict('themeEvidenceProofSummaryMismatch')
+    return [dict(
+        evidenceId=digest([turn['messageId'], sub_eid]),
+        messageId=turn['messageId'],
+        turnIndex=sub_index,
+        start=sub_start,
+        end=sub_end,
+        textHash=sub_text_hash,
+        text=sub_text,
+    )]
 
 def _ids(values, *, maximum=64):
     if not isinstance(values,list) or not 1 <= len(values) <= maximum:
@@ -79,8 +185,18 @@ def supported_atom_catalog(*, atoms, turns):
         if not isinstance(expected,list) or any(type(i) is not int for i in expected) or set(expected)!=indices:
             raise LiveThemeConflict('atomEvidenceTurnMismatch')
         memory_public={k:v for k,v in memory.items() if not k.startswith('_')}
+        content_hash=digest(memory_public)
+        if '_themeEvidenceProof' in memory:
+            evidence=_verify_theme_evidence_proof(
+                memory=memory,
+                content_hash=content_hash,
+                support_proof_hash=proof,
+                ranges=ranges,
+                evidence=evidence,
+                turns_by_index=by_index,
+            )
         state=atom.get('state','active')
-        result.append(dict(atomId=aid,content=memory_public,contentHash=digest(memory_public),
+        result.append(dict(atomId=aid,content=memory_public,contentHash=content_hash,
             dimensions=memory.get('dimensions') or [memory.get('memoryKind')],
             supportState='supported' if state=='active' else 'superseded' if state in {'merged','superseded','retracted'} else 'conflicted',
             evidenceIds=list(dict.fromkeys(e['evidenceId'] for e in evidence)),evidence=evidence))

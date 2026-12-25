@@ -1288,6 +1288,10 @@ class ModelAssistedOwnerTruthLiveConversationExtractor:
                 selected_spans = [spans[index] for index in source_indices]
             except (KeyError, TypeError) as error:
                 raise contract_failure("proposalBuild", "evidenceInvalid") from error
+            evidence_span, evidence_spans = self._verified_proposal_spans(
+                source=source, turns=turns, spans=spans, memory=memory,
+                selected_spans=selected_spans, peer_memories=memories,
+            )
             try:
                 content = enrich_memory_payload_v5(
                     kind=memory_kind,
@@ -1315,10 +1319,8 @@ class ModelAssistedOwnerTruthLiveConversationExtractor:
                     epistemic_status=source_epistemic,
                     sensitivity=SensitivityLevel.STANDARD,
                     content=content,
-                    evidence_span=CandidateEvidenceSpan(
-                        start=min(span.start for span in selected_spans),
-                        end=max(span.end for span in selected_spans),
-                    ),
+                    evidence_span=evidence_span,
+                    evidence_spans=evidence_spans,
                     confidence=0.0,
                     review_mode=CandidateReviewMode.SINGLE,
                     payload_schema_version=OWNER_TRUTH_SCHEMA_VERSION_V5,
@@ -1523,6 +1525,7 @@ class ModelAssistedOwnerTruthLiveConversationExtractor:
                 int(raw_index) for raw_index in memory.get("sourceTurnIndices") or []
             }
             raw_evidence_ids = memory.pop("_sourceEvidenceFragmentIds", None)
+            memory.pop("_themeEvidenceProof", None)
             if raw_evidence_ids:
                 for evidence_id in raw_evidence_ids:
                     evidence = evidence_by_id.get(str(evidence_id))
@@ -1615,23 +1618,477 @@ class ModelAssistedOwnerTruthLiveConversationExtractor:
             ]
             memory["_supportProofHash"] = proof_hash
             bound.append(memory)
+        owner_turns = {
+            index: "\n".join(str(turn.get("text") or "") for turn in fragments)
+            for index, fragments in turns_by_index.items()
+        }
+        turn_index_counts: dict[int, int] = {}
+        for turn in turns:
+            raw_index = turn.get("index")
+            if type(raw_index) is int:
+                turn_index_counts[raw_index] = turn_index_counts.get(raw_index, 0) + 1
+        for memory in bound:
+            source_indices = memory.get("sourceTurnIndices")
+            if (
+                not isinstance(source_indices, list)
+                or len(source_indices) != 1
+                or type(source_indices[0]) is not int
+                or source_indices[0] < 1
+            ):
+                continue
+            turn_index = source_indices[0]
+            if turn_index_counts.get(turn_index) != 1:
+                continue
+            source_turns = turns_by_index.get(turn_index) or []
+            if len(source_turns) != 1:
+                continue
+            source_turn = source_turns[0]
+            if (
+                source_turn.get("role") != "user"
+                or type(source_turn.get("index")) is not int
+                or source_turn["index"] != turn_index
+            ):
+                continue
+            if "_sourceStart" in source_turn:
+                continue
+            source_text = source_turn.get("text")
+            if not isinstance(source_text, str) or not source_text:
+                continue
+            if "contentHash" in source_turn:
+                source_content_hash = source_turn.get("contentHash")
+                if (
+                    not isinstance(source_content_hash, str)
+                    or sha256(source_text.encode("utf-8")).hexdigest()
+                    != source_content_hash
+                ):
+                    continue
+            ranges = memory.get("_sourceEvidenceRanges")
+            if not isinstance(ranges, list) or len(ranges) != 1:
+                continue
+            ref = ranges[0]
+            if not isinstance(ref, dict):
+                continue
+            ref_turn_index = ref.get("turnIndex")
+            start = ref.get("start")
+            end = ref.get("end")
+            if (
+                type(ref_turn_index) is not int
+                or ref_turn_index != turn_index
+                or type(start) is not int
+                or type(end) is not int
+            ):
+                continue
+            leading = len(source_text) - len(source_text.lstrip())
+            trailing = len(source_text.rstrip())
+            if (
+                not (0 <= start < end <= len(source_text))
+                or start != leading
+                or end != trailing
+            ):
+                continue
+            expected_text = source_text[start:end]
+            expected_text_hash = sha256(expected_text.encode("utf-8")).hexdigest()
+            expected_evidence_id = sha256(
+                f"{turn_index}:{start}:{end}:{expected_text_hash}".encode("utf-8")
+            ).hexdigest()
+            if (
+                ref.get("textHash") != expected_text_hash
+                or ref.get("evidenceId") != expected_evidence_id
+            ):
+                continue
+            from app.services.owner_truth_live_memory_support import (
+                _BARE_LOC_REFUSAL_RE,
+            )
+            _time_re = (
+                r"(?:刚刚|刚才|刚|已经|已|昨晚|今晚|昨夜|今晨|今早|昨天|今天|前天|大前天|"
+                r"上周[一二三四五六日天末]?|本周[一二三四五六日天末]?|这周[一二三四五六日天末]?|"
+                r"上(?:个)?月(?:初|底)?|这(?:个)?月(?:初|底)?|本月(?:初|底)?|去年|今年|"
+                r"前日|昨日|今日|上次|那天|当天|当时|(?:星期|礼拜|周)[一二三四五六日天末]|"
+                r"早上|上午|中午|下午|傍晚|晚上|夜里|半夜|凌晨|清晨|早间|晚间|午间|"
+                r"\d{4}年|[一二三四五六七八九十\d]{1,3}(?:月|日|号|点半?|分)|月底|月初|年底|年初|"
+                r"在(?:手机银行|手机|微信|支付宝|网银|银行柜台|银行|柜台|家里|家|公司)[上里]?){1,3}"
+            )
+            _pub_keys = {
+                "facets", "object", "summary", "factType", "predicate",
+                "dimensions", "memoryKind", "qualifiers", "sourceTurnIndices",
+            }
+            _facet_keys = {
+                "time", "goals", "habits", "people", "places", "values",
+                "emotions", "identity", "confidence", "personality", "reflections", "relationships",
+            }
+            _qual_keys = {
+                "place", "polarity", "scenario", "validTime",
+                "strengthExpression", "superlativeAsserted", "currentApplicability",
+            }
+            _vt_keys = {"end", "start", "precision", "expression"}
+            _storage_facets = frozenset({"people", "time", "relationships"})
+            _transfer_facets = frozenset({"people", "time", "relationships", "places"})
+
+            def _supported_single_draft(allowed_polarities: tuple[str, ...]) -> bool:
+                raw_tas = review.get("turnAssessments")
+                raw_mas = review.get("memoryAssessments")
+                omitted = review.get("omittedFactBearingTurnIndices")
+                if not (
+                    review.get("schemaVersion") == "owner-truth-live-memory-support-v1"
+                    and isinstance(raw_tas, list)
+                    and isinstance(raw_mas, list)
+                    and isinstance(omitted, list)
+                    and not any(type(i) is int and i == turn_index for i in omitted)
+                    and [
+                        item.get("speechAct")
+                        for item in raw_tas
+                        if isinstance(item, Mapping)
+                        and type(item.get("turnIndex")) is int
+                        and item["turnIndex"] == turn_index
+                    ]
+                    == ["assertion"]
+                    and memory.get("memoryKind") == "experience"
+                    and memory.get("factType") == "event"
+                    and memory.get("predicate") == "occurred"
+                    and memory.get("dimensions") == ["lifeEvents"]
+                    and memory.get("object") is None
+                    and {k for k in memory if not k.startswith("_")} == _pub_keys
+                    and isinstance(facets := memory.get("facets"), dict)
+                    and set(facets) == _facet_keys
+                    and isinstance(conf := facets["confidence"], (int, float))
+                    and not isinstance(conf, bool)
+                    and conf == conf
+                    and 0.0 <= conf <= 1.0
+                    and isinstance(qualifiers := memory.get("qualifiers"), dict)
+                    and set(qualifiers) == _qual_keys
+                    and qualifiers["place"] is None
+                    and qualifiers["scenario"] is None
+                    and qualifiers["strengthExpression"] is None
+                    and qualifiers["superlativeAsserted"] is False
+                    and qualifiers["polarity"] in allowed_polarities
+                    and qualifiers["currentApplicability"] in ("unknown", "historical")
+                    and isinstance(vt := qualifiers.get("validTime"), dict)
+                    and set(vt) == _vt_keys
+                    and vt["start"] is None
+                    and vt["end"] is None
+                    and vt["precision"] == "unknown"
+                    and (
+                        vt["expression"] is None
+                        or (
+                            qualifiers["currentApplicability"] == "historical"
+                            and isinstance(vt["expression"], str)
+                            and bool(vt["expression"])
+                            and vt["expression"] == vt["expression"].strip()
+                        )
+                    )
+                    and sum(
+                        1
+                        for item in bound
+                        if (
+                            isinstance(item.get("sourceTurnIndices"), list)
+                            and any(type(i) is int and i == turn_index for i in item["sourceTurnIndices"])
+                        )
+                        or (
+                            item is not memory
+                            and isinstance(item.get("_sourceEvidenceRanges"), list)
+                            and any(
+                                isinstance(r, dict)
+                                and type(r.get("turnIndex")) is int
+                                and r["turnIndex"] == turn_index
+                                for r in item["_sourceEvidenceRanges"]
+                            )
+                        )
+                    )
+                    == 1
+                ):
+                    return False
+                turn_mas = [
+                    a
+                    for a in raw_mas
+                    if isinstance(a, Mapping)
+                    and isinstance(a.get("supportingTurnIndices"), list)
+                    and any(type(i) is int and i == turn_index for i in a["supportingTurnIndices"])
+                ]
+                return bool(turn_mas) and all(
+                    a.get("verdict") == "supported" and len(a["supportingTurnIndices"]) == 1
+                    for a in turn_mas
+                )
+
+            def _attached_evidence_literal_ok(
+                *,
+                facet_pieces: tuple[str, ...],
+                time_pieces: tuple[str, ...],
+                allowed_facets: frozenset[str],
+                forbidden_text: str = "",
+                forbidden_tokens: tuple[str, ...] = (),
+            ) -> bool:
+                facets = memory["facets"]
+                for fk, fv in facets.items():
+                    if fk == "confidence":
+                        continue
+                    if not isinstance(fv, list):
+                        return False
+                    if not fv:
+                        continue
+                    if fk not in allowed_facets:
+                        return False
+                    for item in fv:
+                        if not (
+                            isinstance(item, dict)
+                            and set(item) == {"value", "evidenceMode", "confidence", "sourceTurnIndices"}
+                            and item["evidenceMode"] == "ownerStated"
+                            and isinstance(item["confidence"], (int, float))
+                            and not isinstance(item["confidence"], bool)
+                            and item["confidence"] == item["confidence"]
+                            and 0.0 <= item["confidence"] <= 1.0
+                            and isinstance(item["sourceTurnIndices"], list)
+                            and len(item["sourceTurnIndices"]) == 1
+                            and type(item["sourceTurnIndices"][0]) is int
+                            and item["sourceTurnIndices"][0] == turn_index
+                            and isinstance(val := item["value"], str)
+                            and bool(val)
+                            and val == val.strip()
+                        ):
+                            return False
+                        if forbidden_text and forbidden_text in val:
+                            return False
+                        if any(
+                            re.search(rf"(?<![0-9.]){re.escape(tok)}(?![0-9.])", val)
+                            for tok in forbidden_tokens
+                            if tok
+                        ):
+                            return False
+                        if fk == "time":
+                            if (
+                                not any(val in p for p in time_pieces)
+                                or val.startswith("在")
+                                or re.fullmatch(_time_re, val) is None
+                            ):
+                                return False
+                        else:
+                            if (
+                                re.fullmatch(r"[\d.]+", val) is not None
+                                or not any(val in p for p in facet_pieces)
+                            ):
+                                return False
+                vt_expr = memory["qualifiers"]["validTime"]["expression"]
+                if vt_expr is not None:
+                    if forbidden_text and forbidden_text in vt_expr:
+                        return False
+                    if any(
+                        re.search(rf"(?<![0-9.]){re.escape(tok)}(?![0-9.])", vt_expr)
+                        for tok in forbidden_tokens
+                        if tok
+                    ):
+                        return False
+                    if (
+                        not any(vt_expr in p for p in time_pieces)
+                        or vt_expr.startswith("在")
+                        or re.fullmatch(_time_re, vt_expr) is None
+                    ):
+                        return False
+                return True
+
+            if (
+                len(expected_text) <= 64
+                and _supported_single_draft(("unknown", "positive"))
+                and (m_src := re.fullmatch(r"(我把([\u4e00-\u9fffA-Za-z0-9]{1,24})收进了)([\u4e00-\u9fffA-Za-z0-9]{2,24})里，([^，,。；;！？!?\s]+)。", expected_text))
+                and _BARE_LOC_REFUSAL_RE.fullmatch(m_src.group(4))
+                and isinstance(memory.get("summary"), str)
+                and (m_sum := re.fullmatch(r"我(?:收(?:存|起|好)了([\u4e00-\u9fffA-Za-z0-9]{1,24})|把([\u4e00-\u9fffA-Za-z0-9]{1,24})收(?:存|起|好)了)。", memory["summary"]))
+                and m_src.group(2) == (m_sum.group(1) or m_sum.group(2))
+                and not re.search(r"[和与及跟或并也又再还都里从没未别]|可能|大概|也许|好像|似乎|应该|听说|据说|以为|打算|准备|差点|几乎|如果|要是|假如|万一|不是|并非|不知|不会|不能|不在|不过|但是|只是|其实|后来|结果|连同|顺便|顺手|一起|收[进到起好]|(?:他|她)说|说[要的]|什么|哪|某", m_src.group(2))
+                and not re.search(r"[和与及跟或并也又再还都]|里(?![层侧头边面的])|可能|大概|也许|好像|似乎|应该|听说|据说|以为|打算|准备|差点|几乎|如果|要是|假如|万一|不是|并非|不知|不会|不能|不在|不过|但是|只是|其实|后来|结果|忘了|记不清|某|哪|什么|没|未|别|放|拿|取|藏|收[进到起好]|(?:他|她)说|说[要的]|连同|顺便|顺手", m_src.group(3))
+                and _attached_evidence_literal_ok(
+                    facet_pieces=(m_src.group(2),),
+                    time_pieces=(m_src.group(2),),
+                    allowed_facets=_storage_facets,
+                )
+            ):
+                excerpt = m_src.group(1)
+                excerpt_end = start + len(excerpt)
+                excerpt_hash = sha256(excerpt.encode("utf-8")).hexdigest()
+                memory["_sourceEvidenceRanges"] = [{
+                    "evidenceId": sha256(f"{turn_index}:{start}:{excerpt_end}:{excerpt_hash}".encode("utf-8")).hexdigest(),
+                    "turnIndex": turn_index,
+                    "start": start,
+                    "end": excerpt_end,
+                    "textHash": excerpt_hash,
+                }]
+                continue
+            full_span = CandidateEvidenceSpan(start=start, end=end)
+            if (
+                len(expected_text) <= 120
+                and _supported_single_draft(("unknown", "positive", "affirmative", "affirmed"))
+            ):
+                amt_re = r"(?:[1-9]\d{0,11}(?:\.\d{1,2})?|0\.(?:[1-9]\d?|0[1-9])|[零一二两三四五六七八九十百千万亿点]{1,16})元"
+                match = re.fullmatch(
+                    rf"(?P<before>(?:{_time_re})?我(?:{_time_re})?(?:(?:给|向)(?P<to1>[^转给向，,；;。？?！!（）()\n\r]{{1,16}})(?:转了|转账了|转账)|转给(?P<to2>[^转给向，,；;。？?！!（）()\n\r]{{1,16}}?(?<![\d.零一二两三四五六七八九十百千万亿点])(?![零一二两三四五六七八九]{{2}}(?:[十百千万亿]|元)|[百千万亿][零一二两三四五六七八九十百千万亿]))))"
+                    rf"(?P<amount>{amt_re})(?P<after>[^，,；;。？?！!（）()\n\r\"'“”‘’]{{2,64}})"
+                    rf"[，,]\s*(?:但|但是|不过|只是)?(?:这笔|该笔|具体|实际)?转账(?:的)?金额(?:请|先)?(?:别|不要|不用|勿)(?:记|记录|记下|记下来|保存|写入|留存)了?[。！!]?",
+                    expected_text,
+                )
+                if match is not None:
+                    before, amt, after = match.group("before", "amount", "after")
+                    to = (match.group("to1") or match.group("to2") or "").strip()
+                    amt_num = amt[:-1]
+                    amt_tokens = {amt_num, amt_num.rstrip("0").rstrip(".") if "." in amt_num else amt_num}
+                    if _attached_evidence_literal_ok(
+                        facet_pieces=(before, after),
+                        time_pieces=(before,),
+                        allowed_facets=_transfer_facets,
+                        forbidden_text=amt,
+                        forbidden_tokens=tuple(amt_tokens),
+                    ):
+                        raw_summary = memory.get("summary")
+                        summary = raw_summary.strip() if isinstance(raw_summary, str) else ""
+                        summary_core = summary[:-1] if summary.endswith("。") else summary
+                        bad_ctx = r"(?:大概|大约|将近|差不多|不到|超过|至少|最多|一共|总共|合计|分别|其实|后来|顺便|好像|可能|应该|或许|也许|没有|不是|并非|未曾|差点|打算|准备|本来|原本|如果|假设|假如|要是|退回|退款|退了|撤回|取消|作废|失败|没转|未转|不对|开玩笑|虚构)"
+                        pub_json = json.dumps({k: v for k, v in memory.items() if not k.startswith("_")}, ensure_ascii=False)
+                        other_pub_json = json.dumps(
+                            {
+                                k: (
+                                    {
+                                        fk: [item["value"] for item in fv]
+                                        for fk, fv in v.items()
+                                        if fk != "confidence"
+                                    }
+                                    if k == "facets" and isinstance(v, dict)
+                                    else v
+                                )
+                                for k, v in memory.items()
+                                if not k.startswith("_") and k not in ("summary", "sourceTurnIndices")
+                            },
+                            ensure_ascii=False,
+                        )
+                        if (
+                            summary_core in (f"{before}一笔{after}", f"{before}{after}")
+                            and re.search(r"[1-9一二两三四五六七八九十百千万亿]", amt_num)
+                            and not amt_num.startswith("点") and not amt_num.endswith("点")
+                            and to and to not in {"自己", "我自己", "本人", "别人", "他人", "某人", "一个人", "对方", "谁", "哪位", "他", "她", "它", "他们", "她们", "那边", "大家", "有人", "每人", "各自"}
+                            and not re.search(r"[和跟与及、或]", to)
+                            and not re.search(r"[又再还也共各没不未别总已曾均将要想怕或约近快多补代帮替错误试]$", to)
+                            and not re.search(bad_ctx, to)
+                            and not re.match(r"^(?:的|了|左右|上下|以上|以下|出头|不止|\d{1,3}[角毛分])", after)
+                            and not re.search(r"[吧吗呢呀啊嘛哦么]$", after)
+                            and after not in {"现金", "费用", "款项", "转账", "金额", "左右", "上下", "以上", "以下", "整额", "而已", "多", "余", "来"}
+                            and not re.search(bad_ctx, after)
+                            and not re.search(r"(?:转了|转账|转给|汇了|汇给|打款|又给|再给)", after)
+                            and not re.search(amt_re, after)
+                            and not re.search(r"\d元", after)
+                            and not re.search(r"(?:\d{1,12}(?:\.\d{1,4})?|[二两三四五六七八九十百千万亿点]{1,16})块钱?", after)
+                            and not re.search(r"(?:美元|港币|人民币|[¥￥$])", after)
+                            and amt not in pub_json
+                            and not any(
+                                re.search(rf"(?<![0-9.]){re.escape(tok)}(?![0-9.])", other_pub_json)
+                                for tok in amt_tokens
+                                if tok
+                            )
+                        ):
+                            memory["_sourceEvidenceRanges"] = [
+                                {
+                                    "evidenceId": sha256(f"{turn_index}:{s}:{e}:{h}".encode("utf-8")).hexdigest(),
+                                    "turnIndex": turn_index, "start": s, "end": e, "textHash": h,
+                                }
+                                for g in ("before", "after")
+                                for s, e in [(start + match.start(g), start + match.end(g))]
+                                for h in [sha256(source_text[s:e].encode("utf-8")).hexdigest()]
+                            ]
+                            continue
+            contracted = ModelAssistedOwnerTruthLiveConversationExtractor._standalone_owner_clause_text(
+                source_text=source_text,
+                span=full_span,
+                memory=memory,
+                owner_turns=owner_turns,
+                peer_memories=bound,
+            )
+            if not (
+                full_span.start <= contracted.start < contracted.end <= full_span.end
+                and (contracted.start != full_span.start or contracted.end != full_span.end)
+            ):
+                continue
+            sub_text = source_text[contracted.start:contracted.end]
+            if not sub_text:
+                continue
+            sub_text_hash = sha256(sub_text.encode("utf-8")).hexdigest()
+            sub_evidence_id = sha256(
+                f"{turn_index}:{contracted.start}:{contracted.end}:{sub_text_hash}".encode(
+                    "utf-8"
+                )
+            ).hexdigest()
+            memory_public = {
+                key: value
+                for key, value in memory.items()
+                if not key.startswith("_")
+            }
+            content_hash = sha256(
+                json.dumps(
+                    memory_public,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                ).encode("utf-8")
+            ).hexdigest()
+            payload = {
+                "schema": "owner-truth-theme-evidence-proof-v1",
+                "supportProofHash": proof_hash,
+                "contentHash": content_hash,
+                "sourceEvidence": {
+                    "evidenceId": expected_evidence_id,
+                    "turnIndex": turn_index,
+                    "start": start,
+                    "end": end,
+                    "textHash": expected_text_hash,
+                },
+                "evidence": {
+                    "evidenceId": sub_evidence_id,
+                    "turnIndex": turn_index,
+                    "start": contracted.start,
+                    "end": contracted.end,
+                    "textHash": sub_text_hash,
+                },
+            }
+            theme_proof_hash = sha256(
+                json.dumps(
+                    payload,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                ).encode("utf-8")
+            ).hexdigest()
+            memory["_themeEvidenceProof"] = {
+                **payload,
+                "proofHash": theme_proof_hash,
+            }
         return bound
 
     @staticmethod
     def _split_chunk_for_refinement(
         chunk: list[dict[str, Any]],
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]] | None:
+        from app.services.owner_truth_live_memory_support import (
+            has_explicit_refusal_for_split,
+            is_standalone_refusal_turn_for_split,
+        )
+
         user_positions = [
             position for position, turn in enumerate(chunk) if turn.get("role") == "user"
         ]
         if len(user_positions) > 1:
-            split_at = user_positions[len(user_positions) // 2]
+            valid_splits = [
+                position
+                for position in user_positions[1:]
+                if not is_standalone_refusal_turn_for_split(str(chunk[position].get("text") or ""))
+            ]
+            if not valid_splits:
+                return None
+            target_position = user_positions[len(user_positions) // 2]
+            split_at = min(
+                valid_splits,
+                key=lambda position: (abs(position - target_position), position),
+            )
             left = chunk[:split_at]
             right = chunk[split_at:]
             if any(item.get("role") == "user" for item in left) and any(
                 item.get("role") == "user" for item in right
             ):
                 return left, right
+            return None
 
         if len(user_positions) != 1:
             return None
@@ -1644,11 +2101,26 @@ class ModelAssistedOwnerTruthLiveConversationExtractor:
             if match.group(0).strip()
         ]
         if len(clauses) < 2:
+            if has_explicit_refusal_for_split(text):
+                return None
             midpoint = len(text) // 2
             if midpoint < 4 or len(text) - midpoint < 4:
                 return None
             clauses = [text[:midpoint], text[midpoint:]]
-        split_clause = max(1, len(clauses) // 2)
+            split_clause = 1
+        else:
+            valid_clause_splits = [
+                idx
+                for idx in range(1, len(clauses))
+                if not is_standalone_refusal_turn_for_split(clauses[idx])
+            ]
+            if not valid_clause_splits:
+                return None
+            target_clause = max(1, len(clauses) // 2)
+            split_clause = min(
+                valid_clause_splits,
+                key=lambda idx: (abs(idx - target_clause), idx),
+            )
         left_text = "".join(clauses[:split_clause]).strip()
         right_text = "".join(clauses[split_clause:]).strip()
         if not left_text or not right_text:
@@ -2175,6 +2647,7 @@ class ModelAssistedOwnerTruthLiveConversationExtractor:
         original_by_index: Mapping[int, Mapping[str, Any]],
     ) -> dict[str, Any]:
         projected = dict(memory)
+        projected.pop("_themeEvidenceProof", None)
         ranges = list(memory.get("_sourceEvidenceRanges") or [])
         compact: list[dict[str, Any]] = []
         for raw in sorted(ranges, key=lambda item: (item["turnIndex"], item["start"])):
@@ -2527,6 +3000,8 @@ class ModelAssistedOwnerTruthLiveConversationExtractor:
                 json.loads(json.dumps(memory, ensure_ascii=False))
                 for memory in memories[start:start + 4]
             ]
+            for item in page:
+                item.pop("_themeEvidenceProof", None)
             add_page(start, page)
         return pages
 
@@ -2764,6 +3239,7 @@ class ModelAssistedOwnerTruthLiveConversationExtractor:
             memory = json.loads(json.dumps(raw_memory, ensure_ascii=False))
             if not memory.get("_sourceEvidenceRanges"):
                 raise contract_failure("supportValidate", "evidenceOutOfRange")
+            memory.pop("_themeEvidenceProof", None)
             memory["_supportProofHash"] = proof_hash
             rebound.append(memory)
         return rebound
@@ -3285,6 +3761,7 @@ class ModelAssistedOwnerTruthLiveConversationExtractor:
         }
         merged["_sourceEvidenceRanges"] = [ranges[key] for key in sorted(ranges)]
         merged.pop("_supportProofHash", None)
+        merged.pop("_themeEvidenceProof", None)
         return merged
 
     @staticmethod
@@ -3313,6 +3790,378 @@ class ModelAssistedOwnerTruthLiveConversationExtractor:
             }
             for turn in raw_turns
         ]
+
+    @staticmethod
+    def _verified_proposal_spans(
+        *,
+        source: OwnerTruthCandidateExtractionInput,
+        turns: list[dict[str, Any]],
+        spans: dict[int, CandidateEvidenceSpan],
+        memory: dict[str, Any],
+        selected_spans: list[CandidateEvidenceSpan],
+        peer_memories: list[dict[str, Any]],
+    ) -> tuple[CandidateEvidenceSpan, tuple[CandidateEvidenceSpan, ...]]:
+        # The old organizer does not always produce private evidence ranges.
+        # Its single contiguous Source span remains the compatibility contract.
+        fallback = CandidateEvidenceSpan(
+            start=min(span.start for span in selected_spans),
+            end=max(span.end for span in selected_spans),
+        )
+        if "_sourceEvidenceRanges" not in memory:
+            if "_themeEvidenceProof" in memory:
+                raise contract_failure("proposalBuild", "evidenceInvalid")
+            return fallback, ()
+
+        ranges = memory["_sourceEvidenceRanges"]
+        source_indices = memory["sourceTurnIndices"]
+        if (
+            not isinstance(ranges, list)
+            or not ranges
+            or any(type(index) is not int for index in source_indices)
+        ):
+            raise contract_failure("proposalBuild", "evidenceInvalid")
+
+        owner_turns: dict[int, str] = {}
+        for turn in turns:
+            if turn.get("role") != "user":
+                continue
+            index = turn.get("index")
+            text = turn.get("text")
+            if type(index) is not int or index in owner_turns or not isinstance(text, str):
+                raise contract_failure("proposalBuild", "evidenceInvalid")
+            owner_turns[index] = text
+
+        # Recovery Sources consist of the ordered Owner turns only. Bind the
+        # verified offsets to that exact text rather than searching by quote.
+        if (source.source_metadata or {}).get("origin") == "liveRecoverySnapshot":
+            raw_owner_text = "\n".join(owner_turns.values())
+            if source.source_text not in (raw_owner_text, raw_owner_text.strip()):
+                raise contract_failure("proposalBuild", "evidenceInvalid")
+
+        verified_spans: list[CandidateEvidenceSpan] = []
+        covered_indices: set[int] = set()
+        for ref in ranges:
+            if not isinstance(ref, Mapping):
+                raise contract_failure("proposalBuild", "evidenceInvalid")
+            index, start, end = ref.get("turnIndex"), ref.get("start"), ref.get("end")
+            if (
+                type(index) is not int
+                or type(start) is not int
+                or type(end) is not int
+                or index not in source_indices
+                or index not in owner_turns
+                or index not in spans
+            ):
+                raise contract_failure("proposalBuild", "evidenceInvalid")
+            text = owner_turns[index]
+            leading = len(text) - len(text.lstrip())
+            trailing = len(text.rstrip())
+            if not leading <= start < end <= trailing:
+                raise contract_failure("proposalBuild", "evidenceInvalid")
+            fragment = text[start:end]
+            text_hash = sha256(fragment.encode("utf-8")).hexdigest()
+            evidence_id = sha256(f"{index}:{start}:{end}:{text_hash}".encode("utf-8")).hexdigest()
+            if ref.get("textHash") != text_hash or ref.get("evidenceId") != evidence_id:
+                raise contract_failure("proposalBuild", "evidenceInvalid")
+
+            owner_span = spans[index]
+            source_start = owner_span.start + start - leading
+            source_end = owner_span.start + end - leading
+            if (
+                not owner_span.start <= source_start < source_end <= owner_span.end
+                or source.source_text[source_start:source_end] != fragment
+            ):
+                raise contract_failure("proposalBuild", "evidenceInvalid")
+            verified_spans.append(CandidateEvidenceSpan(start=source_start, end=source_end))
+            covered_indices.add(index)
+        if covered_indices != set(source_indices):
+            raise contract_failure("proposalBuild", "evidenceInvalid")
+
+        # Retain the existing envelope for internal compatibility while
+        # publishing the exact verified Source regions. Overlapping regions
+        # can share an existing continuous range, but gaps must stay out.
+        regions: list[CandidateEvidenceSpan] = []
+        for span in sorted(set(verified_spans), key=lambda item: (item.start, item.end)):
+            if regions and span.start < regions[-1].end:
+                previous = regions[-1]
+                regions[-1] = CandidateEvidenceSpan(
+                    start=previous.start, end=max(previous.end, span.end),
+                )
+            else:
+                regions.append(span)
+        proof_span = None
+        if "_themeEvidenceProof" in memory:
+            if (
+                len(ranges) != 1
+                or len(source_indices) != 1
+                or len(regions) != 1
+                or regions[0] != spans[source_indices[0]]
+            ):
+                raise contract_failure("proposalBuild", "evidenceInvalid")
+            from app.domain.owner_truth.live_topics import LiveThemeConflict, supported_atom_catalog
+            try:
+                catalog = supported_atom_catalog(
+                    atoms=[{"id": "proposal", "memory": memory}], turns=turns,
+                )
+            except LiveThemeConflict:
+                raise contract_failure("proposalBuild", "evidenceInvalid") from None
+            evidences = catalog[0]["evidence"] if len(catalog) == 1 else ()
+            if len(evidences) != 1:
+                raise contract_failure("proposalBuild", "evidenceInvalid")
+            sub = evidences[0]
+            index = sub["turnIndex"]
+            owner_span = spans[index]
+            leading = len(owner_turns[index]) - len(owner_turns[index].lstrip())
+            proof_span = CandidateEvidenceSpan(
+                start=owner_span.start + sub["start"] - leading,
+                end=owner_span.start + sub["end"] - leading,
+            )
+            if (
+                not owner_span.start <= proof_span.start < proof_span.end <= owner_span.end
+                or source.source_text[proof_span.start:proof_span.end] != sub["text"]
+            ):
+                raise contract_failure("proposalBuild", "evidenceInvalid")
+
+        if len(regions) == 1:
+            region = regions[0]
+            if len(source_indices) == 1 and region == spans[source_indices[0]]:
+                region = ModelAssistedOwnerTruthLiveConversationExtractor._standalone_owner_clause(
+                    source=source, span=region, memory=memory, owner_turns=owner_turns,
+                    peer_memories=peer_memories,
+                )
+            if proof_span is not None and region != proof_span:
+                raise contract_failure("proposalBuild", "evidenceInvalid")
+            return region, ()
+        return fallback, tuple(regions)
+
+    @staticmethod
+    def _standalone_owner_clause_text(
+        *, source_text: str, span: CandidateEvidenceSpan,
+        memory: Mapping[str, Any], owner_turns: Mapping[int, str],
+        peer_memories: list[dict[str, Any]],
+    ) -> CandidateEvidenceSpan:
+        """Conservatively contract an independently complete, literal first clause.
+
+        Require an additive, independent event or a local exclusion of a
+        different named detail. Keep the verified interval where punctuation,
+        scope, attribution, qualification or reference is uncertain.
+        """
+        if (
+            memory.get("memoryKind") != "experience"
+            or memory.get("factType") != "event"
+            or memory.get("predicate") != "occurred"
+            or memory.get("object") is not None
+        ):
+            return span
+        text = source_text[span.start:span.end]
+        # Do not combine pieces or take the first of several string matches.
+        clauses = re.fullmatch(r"([^，,。！？；;!?]+)[，,]([^，,。！？；;!?]+)[。.]?", text)
+        if clauses is None:
+            return span
+        first, remainder = clauses.groups()
+        primary = str(memory.get("summary") or "").strip()
+        if primary not in (first, first + "。", first + "."):
+            return span
+        if source_text.count(first) != 1:
+            return span
+        # Exact wording is necessary but not sufficient. An isolated
+        # subordinate clause, quotation, negation or intended action cannot
+        # prove a complete affirmative first-person event.
+        first_person = re.match(r"^我(?:们)?(?!们|的|家|哥|兄|姐|弟|妹|爸|妈|父|母|儿|女|妻|夫|同事|朋友|老师)", first)
+        completion = r"了|过|完|好|成|住|到|进|入|见|清楚|开|上|下"
+        dangling = ("把", "将", "在", "给", "对", "从", "向", "的", "或者", "因为", "所以", "然后")
+        if first_person is None or not re.search(completion, first) or first.endswith(dangling):
+            return span
+        truth_scope = (
+            "不", "没", "未", "否", "想", "希望", "打算", "计划", "差点",
+            "本来", "如果", "假如", "假设", "或许", "可能", "也许", "虽然", "但是",
+            "却", "其实", "只是", "听说", "据说", "说道", "说过", "我说", "他说", "她说",
+            "问道", "我问", "以为", "更正", "改口", "改为",
+            "撤回", "收回", "取消", "“", "”", "「", "」", '"', "'",
+        )
+        reference_scope = ("这件", "那件", "这段", "那段", "前面", "上面", "前一句", "上一句", "上句", "前句",
+                           "上句话", "前句话", "前一段", "上一段", "刚才的话", "上述", "同一", "它", "其")
+        if any(cue in first for cue in truth_scope + reference_scope + ("她", "他")):
+            return span
+
+        # The direct object after an aspect/result marker is one conservative
+        # way to spot a later clause referring back to the same thing. For
+        # preposed objects, exact repeated prefixes also prevent contraction.
+        markers = list(re.finditer(completion, first))
+        first_object = first[markers[-1].end():].strip()
+        other_turns = [value for index, value in owner_turns.items() if index not in memory["sourceTurnIndices"]]
+        corrections = ("说错", "更正", "改口", "其实", "不是", "并未", "没有", "差点", "收回", "撤回")
+        for value in other_turns:
+            if any(cue in value for cue in corrections) and (
+                not first_object or first_object in value
+                or any(cue in value for cue in ("说错", "更正", "改口", "前面的话", "刚才的话"))
+            ):
+                return span
+
+        refusal = re.fullmatch(
+            r"(.+?)(?:别记(?:录)?|不要记(?:录)?|不用记(?:录)?|别留|不要留|不留|不用留|别保存|不要保存|不保存|不用保存)(?:了)?",
+            remainder,
+        )
+        if refusal is not None:
+            target = refusal.group(1).strip()
+            if target.endswith("就"):
+                candidate = target[:-1].strip()
+                if not candidate or candidate.endswith("的"):
+                    return span
+                target = candidate
+            # A refusal concerning the first event, all material or an
+            # anaphoric object cannot itself authorize the retained clause.
+            target_parts = [part for part in target.split("的") if part]
+            refusal_scope = (
+                "都", "全部", "全段", "整段", "整句", "全句", "所有", "统统",
+                "一起", "一并", "一同", "前一句", "这事", "那事",
+                "这句", "那句", "这个", "那个", "这些", "那些", "这种", "那种",
+                "这类", "那类", "这条", "那条", "这次", "那次", "这回", "那回",
+                "这笔", "那笔", "此事", "此条", "此类", "该句", "该段", "该事",
+                "该条", "刚才", "以上", "以下", "这里", "那里", "这边", "那边",
+                "这一", "那一", "这项", "那项", "此项", "该项", "本笔", "本次",
+                "此次", "当前", "这件事", "那件事", "里头", "里面",
+                "还是", "算了", "干脆", "暂时", "暂且", "最好", "千万", "大概",
+                "应该", "好像", "似乎", "顺便", "顺手", "不要", "不用", "免得",
+                "否则", "不然", "除非", "万一", "或者", "哪怕", "即使", "原来",
+                "结果", "因为", "所以", "然后", "已经", "不过", "可是",
+            )
+            standalone_non_detail = {
+                "先", "也", "就", "再", "仍", "还", "真", "这", "那", "你",
+                "我", "他", "她", "谁", "全", "整", "总", "最", "更", "又",
+                "却", "只", "刚", "曾", "咱们", "我们", "你们", "他们", "她们",
+                "自己",
+            }
+            abstract_attributes = {
+                "金额", "钱", "钱数", "数额", "款项", "价格", "价钱", "费用",
+                "花费", "花销", "总价", "单价", "成本", "收入", "支出", "金额数",
+                "数量", "数目", "个数", "人数", "次数", "数字", "数值",
+                "日期", "日子", "时间", "时刻", "时段", "时长", "天数", "年份",
+                "月份", "钟点", "地点", "地址", "位置", "场所", "住址", "去向",
+                "姓名", "名字", "名称", "称呼", "电话", "电话号码", "手机号",
+                "手机号码", "座机号", "座机号码", "号码", "编号", "账号", "卡号",
+                "单号", "邮箱", "微信号", "车牌号", "门牌号", "房间号", "身份证号",
+                "年龄", "生日", "密码", "验证码", "联系方式", "原因", "理由",
+                "细节", "详情", "信息", "内容", "数据", "备注", "原话", "原文",
+                "比例", "折扣",
+            }
+            bare_target = re.sub(
+                r"^(?:具体|实际|详细|相关|对应|确切|准确|真实|最终|主要|大概|大约)(?:的)?",
+                "",
+                target,
+            ).strip()
+            money_in_first = bool(re.search(
+                r"[¥￥]\s*\d+(?:\.\d+)?|(?:\d+(?:\.\d+)?|[零〇一二两三四五六七八九十百千万]+(?:点[零〇一二三四五六七八九]+)?)(?:块钱|元|圆|人民币|RMB|rmb)|(?:\d+(?:\.\d+)?|[零〇一二两三四五六七八九十百千万]*[十百千万][零〇一二两三四五六七八九十百千万]*)块",
+                first,
+            ))
+            time_in_first = bool(re.search(
+                r"周[一二三四五六日天]|星期[一二三四五六日天]|(?:昨|今|前|后|明)天|(?:上|本|下)周|(?:去|今|明)年|\d{1,2}月|\d{1,2}[日号]|\d{1,2}:\d{2}|[零〇一二两三四五六七八九十\d]+点",
+                first,
+            ))
+            qty_in_first = bool(re.search(
+                r"(?:\d+|[零〇一二两三四五六七八九十百千万]+)[个件条张本瓶杯盒袋份次人天台辆套双只支把]",
+                first,
+            ))
+            code_in_first = bool(re.search(r"\d{3,}|[零〇一二三四五六七八九]{3,}", first))
+            target_names_first_value = (
+                bare_target in abstract_attributes
+                or (money_in_first and bare_target.endswith(("金额", "钱数", "数额", "款项", "价格", "价钱", "费用", "花销", "花费", "总价", "单价", "钱")))
+                or (time_in_first and bare_target.endswith(("日期", "时间", "时刻", "时段", "钟点", "年份", "月份", "日子")))
+                or (qty_in_first and bare_target.endswith(("数量", "数目", "个数", "人数", "次数")))
+                or (code_in_first and bare_target.endswith(("电话", "电话号码", "手机号", "手机号码", "座机号", "座机号码", "身份证号", "卡号", "账号", "单号", "编号", "号码")))
+            )
+            if (
+                not target_parts
+                or target == first
+                or target in standalone_non_detail
+                or target.endswith(("也", "先", "就", "再", "还", "别"))
+                or any(part in first for part in target_parts)
+                or any(cue in target for cue in reference_scope + truth_scope + refusal_scope)
+                or target_names_first_value
+            ):
+                return span
+        else:
+            additive = re.fullmatch(r"(?:同时|另外|此外|还有|并且|而且)(.+)", remainder)
+            if additive is None:
+                return span
+            second = additive.group(1).strip()
+            # Coupled actions, ordered parts of one event, corrections and
+            # instructions about earlier speech may change the first claim.
+            if (
+                any(cue in second for cue in truth_scope + reference_scope
+                    + ("因为", "所以", "结果", "最后", "原来", "原因", "程度", "才是",
+                       "一起", "一并", "也一同", "错", "别", "不留", "别存", "勿", "千万"))
+                or re.search(r"第[一二三四五六七八九十两0-9]+", second)
+            ):
+                return span
+            disposal = re.match(r"^(?:我(?:们)?|他(?:们)?|她(?:们)?)?把(.+)", second)
+            independent_subject = re.match(r"^(?:我(?:们)?|他(?:们)?|她(?:们)?)(?!的|家)", second)
+            peer = any(
+                item is not memory
+                and item.get("memoryKind") == "experience"
+                and item.get("factType") == "event"
+                and item.get("sourceTurnIndices") == memory.get("sourceTurnIndices")
+                and item.get("_sourceEvidenceRanges") == memory.get("_sourceEvidenceRanges")
+                and str(item.get("summary") or "").strip() in (second, second + "。", second + ".")
+                for item in peer_memories
+            )
+            if not (disposal or independent_subject or peer):
+                return span
+            if second.endswith(dangling) or not re.search(completion + r"|在", second):
+                return span
+            if first_object and first_object in second:
+                return span
+            first_disposal = re.match(r"^我(?:们)?把(.+)", first)
+            if first_disposal and disposal and first_disposal.group(1)[0] == disposal.group(1)[0]:
+                # The nearby preposed nouns may identify the same object.
+                # Without a separate boundary, retain the original wording.
+                return span
+
+        # A qualifier or derived facet may itself require other evidence.
+        # Contract only when every explicit textual value is inside the
+        # first clause and normalized dates require no omitted context.
+        qualifiers = memory.get("qualifiers")
+        facets = memory.get("facets")
+        if not isinstance(qualifiers, Mapping) or not isinstance(facets, Mapping):
+            return span
+        if qualifiers.get("polarity") not in ("positive", "unknown"):
+            return span
+        if qualifiers.get("superlativeAsserted") is not False:
+            return span
+        valid_time = qualifiers.get("validTime")
+        if not isinstance(valid_time, Mapping) or valid_time.get("start") or valid_time.get("end"):
+            return span
+        values = [qualifiers.get(key) for key in ("place", "scenario", "strengthExpression")]
+        values.append(valid_time.get("expression"))
+        for field, entries in facets.items():
+            if field == "confidence":
+                continue
+            if not isinstance(entries, list) or any(not isinstance(item, Mapping) for item in entries):
+                return span
+            values.extend(item.get("value") for item in entries)
+        if any(value is not None and (not isinstance(value, str) or value not in first) for value in values):
+            return span
+        return CandidateEvidenceSpan(start=span.start, end=span.start + len(first))
+
+    @staticmethod
+    def _standalone_owner_clause(
+        *, source: OwnerTruthCandidateExtractionInput, span: CandidateEvidenceSpan,
+        memory: Mapping[str, Any], owner_turns: Mapping[int, str],
+        peer_memories: list[dict[str, Any]],
+    ) -> CandidateEvidenceSpan:
+        """Conservatively contract an independently complete, literal first clause.
+
+        Require an additive, independent event or a local exclusion of a
+        different named detail. Keep the verified interval where punctuation,
+        scope, attribution, qualification or reference is uncertain.
+        """
+        return ModelAssistedOwnerTruthLiveConversationExtractor._standalone_owner_clause_text(
+            source_text=source.source_text,
+            span=span,
+            memory=memory,
+            owner_turns=owner_turns,
+            peer_memories=peer_memories,
+        )
 
     @staticmethod
     def _owner_evidence_spans(
