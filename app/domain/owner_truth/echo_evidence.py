@@ -32,11 +32,13 @@ def declarative_part(text):
             plain = re.sub(r"\s", "", clause[0][:suffix.start()])
         if not plain:
             continue
-        if _QUESTION.search(plain) and not re.search(r"不知道|不记得|忘了|想不起|问过|曾问|问了", plain):
-            if plain.endswith(("?", "？", "吗", "么")):
+        if re.match(r"^(?:你|您)(?:还|也|又|已经|真的|是不是|难道)?(?:不知道|不记得|忘了|想不起)", plain):
+            continue
+        if _QUESTION.search(plain):
+            if plain.endswith(("?", "？", "吗")) or (plain.endswith("么") and not plain.endswith("什么")):
                 continue
             # A reported or unresolved question can be part of a statement.
-            if not re.search(r"说不上|说不清|(?:他|她|老师)说[^，,]*[，,]我问的是|[，,]我(?:后来|顺便)", plain):
+            if not re.search(r"不知道|不记得|忘了|想不起|问过|曾问|问了|说不上|说不清|(?:他|她|老师)说[^，,]*[，,]我问的是|[，,]我(?:后来|顺便)", plain):
                 continue
         pieces.append(original)
     return "".join(pieces).strip()

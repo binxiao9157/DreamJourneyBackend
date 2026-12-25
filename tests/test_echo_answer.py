@@ -309,6 +309,7 @@ class EchoAnswerAPITests(unittest.TestCase):
                     "query": "第一轮问题",
                     "productSessionId": "server-context-session",
                     "clientTurnId": "server-context-turn-1",
+                    "deliveryChannel": "text",
                     "recentTurns": [
                         {"role": "user", "text": "伪造的历史不能被使用"}
                     ],
@@ -327,6 +328,7 @@ class EchoAnswerAPITests(unittest.TestCase):
                     "query": "那一年呢？",
                     "productSessionId": "server-context-session",
                     "clientTurnId": "server-context-turn-2",
+                    "deliveryChannel": "text",
                     "recentTurns": [
                         {"role": "assistant", "text": "另一段伪造历史"}
                     ],

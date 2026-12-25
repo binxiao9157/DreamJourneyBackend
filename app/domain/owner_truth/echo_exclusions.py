@@ -14,19 +14,24 @@ def owner_instruction(text):
     masked = _QUOTE.sub(lambda m: " " * len(m[0]), text)
     if _STOP.search(masked):
         return "stop", ""
-    if (match := _CORRECT.match(text)):
-        return "correct", text[match.end():]
     if re.match(r"^(?:请)?(?:忘掉|忘了|删除)(?:之前|以前|刚才|那件事)", text):
         return "clarify", ""
+    # A correction invalidates the preceding turn even when the owner
+    # withdraws the replacement in the same breath.
+    correction = _CORRECT.match(text)
+    if correction:
+        text = text[correction.end():]
+        masked = masked[correction.end():]
     match = _EXCLUDE.search(masked)
     if not match or re.search(r"(?:他|她|老师|妈妈|爸爸)说[：:]?$", masked[:match.start()]):
-        return None, text
+        return "correct" if correction else None, text
     prefix = text[:match.start()].rstrip("，,、：: ")
     if not prefix or re.match(r"^(刚才|上一句|前一句)", match[0]):
-        return "previous", ""
+        return "correct" if correction else "previous", ""
     # Keep independently delimited facts before the excluded sentence.
-    parts = re.split(r"(?<=[。！？!?；;])", prefix.rstrip("。！？!?；;"))
-    return "exclude", "".join(parts[:-1]).strip()
+    end = len(prefix.rstrip("。！？!?；;"))
+    boundary = max((m.end() for m in re.finditer(r"[。！？!?；;]", masked[:end])), default=0)
+    return "correct" if correction else "exclude", text[:boundary].strip()
 
 
 def owner_edit(text):

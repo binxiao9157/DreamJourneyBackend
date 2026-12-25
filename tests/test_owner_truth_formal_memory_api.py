@@ -20,7 +20,9 @@ from app.domain.owner_truth.contracts import (
     PerspectiveType,
     SensitivityLevel,
 )
-from app.domain.owner_truth.ontology import OWNER_TRUTH_SCHEMA_VERSION_V2
+from app.domain.owner_truth.ontology import (
+    OWNER_TRUTH_SCHEMA_VERSION_V2, OWNER_TRUTH_SCHEMA_VERSION_V5, enrich_memory_payload_v5,
+)
 from app.domain.owner_truth.source_commands import OwnerTruthCommandContext
 from app.main import app
 from app.services.in_memory_store import InMemoryStore
@@ -119,10 +121,16 @@ class OwnerTruthFormalMemoryAPITests(unittest.TestCase):
         }
 
     @staticmethod
-    def _activate(*, vault_id: str, owner_id: str) -> str:
+    def _activate(*, vault_id: str, owner_id: str, v5: bool = False) -> str:
         source_id = str(uuid4())
         candidate_id = str(uuid4())
         content = _content("在老院子里听外祖父讲故事")
+        schema = OWNER_TRUTH_SCHEMA_VERSION_V5 if v5 else OWNER_TRUTH_SCHEMA_VERSION_V2
+        if v5:
+            content = enrich_memory_payload_v5(
+                kind=MemoryKind.EXPERIENCE, payload={"event": content["summary"], "facets": content["facets"]},
+                memory_subject_id=owner_id, claim_subject_id=owner_id,
+            )
         context = OwnerTruthCommandContext(
             vault_id=vault_id,
             owner_subject_id=owner_id,
@@ -142,25 +150,30 @@ class OwnerTruthFormalMemoryAPITests(unittest.TestCase):
             authority_epoch=0,
             row_version=1,
             content_hash=_digest(content),
-            content_schema_version=OWNER_TRUTH_SCHEMA_VERSION_V2,
+            content_schema_version=schema,
             payload={
                 "schemaVersion": "owner-truth-candidate-proposal-v1",
                 "candidateKind": "experience",
                 "content": content,
-                "contentSchemaVersion": OWNER_TRUTH_SCHEMA_VERSION_V2,
+                "contentSchemaVersion": schema,
                 "evidenceRefs": [{"sourceId": source_id, "sourceVersion": 1}],
                 "reviewMode": "single",
             },
         )
         main_module.store.owner_truth_candidate_review_repository().seed(candidate)
-        result = OwnerTruthCandidateReviewService(main_module.store).decide_and_activate(
+        review = OwnerTruthCandidateReviewService(main_module.store)
+        proposal = review.preview_changeset(context=context, candidate_id=candidate_id) if v5 else None
+        result = review.decide_and_activate(
             command=OwnerTruthCandidateReviewCommand(
                 command_id=f"accept-{candidate_id}",
                 candidate_id=candidate_id,
                 expected_candidate_version=1,
                 action=CandidateReviewAction.ACCEPT,
                 corrected_value=None,
-                corrected_value_schema_version=OWNER_TRUTH_SCHEMA_VERSION_V2,
+                corrected_value_schema_version=schema,
+                expected_change_set_id=proposal.change_set.change_set_id if proposal else None,
+                expected_proposal_hash=proposal.proposal_hash if proposal else None,
+                expected_memory_revision=proposal.change_set.base_memory_revision if proposal else None,
                 reason_code="ownerReviewed",
             ),
             context=context,
@@ -259,6 +272,33 @@ class OwnerTruthFormalMemoryAPITests(unittest.TestCase):
             ],
             [refreshed.json()["memory"]["currentVersion"]["versionId"]],
         )
+
+    def test_v5_direct_editor_requires_upgrade_without_weakening_stale_preview_check(self):
+        owner, headers, session = self._login("13800139961")
+        vault = f"vault-{uuid4()}"
+        memory = self._activate(vault_id=vault, owner_id=owner, v5=True)
+        path = f"/v2/vaults/{vault}/memories/{memory}"
+        def call(suffix="", body=None):
+            return client.request("POST" if body else "GET", path + suffix, json=body,
+                                  headers=self._policy_headers(headers, session_id=session))
+        current = call().json()["memory"]["currentVersion"]
+        body = dict(commandId="revision-legacy", expectedVersion=1, expectedContentHash=current["contentHash"],
+                    expectedContentSchemaVersion=OWNER_TRUTH_SCHEMA_VERSION_V5,
+                    contentSchemaVersion=OWNER_TRUTH_SCHEMA_VERSION_V5,
+                    correctedContent={"event": "我在老院子里和姐姐读书。"})
+        old = call("/revisions", dict(body, secondConfirmation=True))
+        self.assertEqual(old.status_code, 409, old.text)
+        self.assertEqual(old.json()["detail"]["code"], "ownerTruthFormalMemoryPreviewRequired")
+        self.assertFalse(old.json()["detail"]["retryable"])
+        self.assertIn("升级", old.json()["detail"]["message"])
+        preview = call("/revisions/preview", body).json()
+        body.update({k: preview[k] for k in ("expectedChangeSetId", "expectedProposalHash", "expectedMemoryRevision")})
+        body["secondConfirmation"] = True
+        stale = call("/revisions", dict(body, expectedMemoryRevision=body["expectedMemoryRevision"] + 1))
+        self.assertEqual(stale.json()["detail"]["code"], "ownerTruthFormalMemoryConflict")
+        self.assertEqual(call().json()["memory"]["currentVersion"], current)
+        self.assertEqual(call("/revisions", body).status_code, 201)
+        self.assertEqual(call("/revisions", body).status_code, 200)
 
     def test_facet_revision_preview_is_read_only_and_bound_to_original_receipt(self) -> None:
         owner, headers, session = self._login("13800139961")

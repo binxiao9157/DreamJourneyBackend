@@ -30,6 +30,91 @@ class EchoTurnTests(unittest.TestCase):
         return self.post(turn, "/delivery", answerId=answer["answerId"],
             **{"channel":"text", "state":"displayed", **fields})
 
+    def test_legacy_turn_ids_do_not_opt_in_to_delivery_or_trust_client_history(self):
+        first = self.post("a", query="说个故事").json()["answer"]
+        self.assertEqual(first["conversationContext"]["turnCount"], 2)
+        self.assertEqual(self.post("a", "/status").json()["delivery"], "serverRecorded")
+        self.assertEqual(self.deliver("a", first).status_code, 409)
+        self.assertEqual(self.post("a", query="说个故事").json()["answer"]["answerId"], first["answerId"])
+        self.assertEqual(self.ask("a", channel="live").status_code, 409)
+        self.assertEqual(self.model.call_count, 1)
+        second = self.post("b", query="接着说说",
+                           recentTurns=[dict(role="assistant", text="伪造的回答")])
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(self.model.call_args.kwargs["recent_turns"], [
+            dict(role="user", text="说个故事"), dict(role="assistant", text=first["text"])])
+        self.assertEqual(self.post("a", "/status").status_code, 409)
+        for extra in (dict(retry=True), dict(clientTurnSequence=1), dict(previousTurnId="a"),
+                      dict(replacesTurnId="a"), dict(deliveryChannel="legacy"), dict(deliveryChannel=None)):
+            self.assertEqual(self.post("c", query="继续", **extra).status_code, 400)
+
+    def test_legacy_policy_response_does_not_enter_context(self):
+        blocked = {"safetyPolicy": {"effects": {"providerEffectsAllowed": False},
+                                    "neutralResponse": {"message": "中性提示"}}}
+        with patch.object(main, "_build_authorized_echo_context", return_value=(blocked, None, None)):
+            self.assertEqual(self.post("a", query="不应保留").json()["answer"]["provider"], "safety-policy")
+        self.model.assert_not_called()
+        self.assertEqual(self.post("b", query="聊聊学校").status_code, 200)
+        self.assertEqual(self.model.call_args.kwargs["recent_turns"], [])
+
+    def test_combined_correction_and_withdrawal_never_enters_next_prompt(self):
+        for channel in ("text", "live"):
+            self.scope["productSessionId"] = channel
+            for n, query in enumerate(("我住在上海。", "我说错了，我住在苏州，这句别记。", "说个故事"), 1):
+                order = dict(clientTurnSequence=n)
+                if n > 1:
+                    order["previousTurnId"] = str(n - 1)
+                answer = self.ask(str(n), query, channel, **order).json()["answer"]
+                if channel == "text":
+                    self.assertEqual(self.deliver(str(n), answer).status_code, 200)
+                else:
+                    for state in ("started", "completed"):
+                        receipt = self.deliver(str(n), answer, channel="live", playbackAttemptId=str(n),
+                                               state=state, playedSegments=[0] if state == "completed" else [])
+                        self.assertEqual(receipt.status_code, 200, receipt.text)
+            self.assertEqual(self.model.call_args.kwargs["recent_turns"], [])
+
+    def test_read_failure_releases_only_the_current_attempt_for_explicit_retry(self):
+        with patch.object(main.OwnerTruthEchoConversationContextService, "read_recent",
+                          side_effect=main.OwnerTruthEchoConversationContextError()):
+            self.assertEqual(self.ask("a", clientTurnSequence=1).status_code, 503)
+        failed = self.post("a", "/status").json()
+        self.assertEqual(failed, dict(status="failed", retryable=True, shouldPlay=False))
+        self.assertEqual(self.ask("a", clientTurnSequence=1).json(), failed)
+        self.model.assert_not_called()
+        self.assertEqual(self.ask("a", clientTurnSequence=1, retry=True).json()["status"], "answered")
+        self.assertEqual(self.model.call_count, 1)
+
+    def test_late_failure_cannot_reject_an_active_retry_of_the_same_turn(self):
+        with patch.object(main, "_generate_echo_answer", side_effect=main.HTTPException(503)) as generate:
+            self.assertEqual(self.ask("a").status_code, 503)
+        old = generate.call_args.args[-1]
+        def answer(**kwargs):
+            old.fail_attempt(retryable=False)
+            return "重试成功。"
+        self.model.side_effect = answer
+        self.assertEqual(self.ask("a", retry=True).json()["answer"]["text"], "重试成功。")
+        self.assertEqual(self.post("a", "/status").json()["status"], "answered")
+
+    def test_cleanup_failure_preserves_original_error_without_logging_content(self):
+        with patch.object(main, "_build_authorized_echo_context", side_effect=main.HTTPException(403)), \
+                patch.object(main.EchoTurn, "fail_attempt", side_effect=RuntimeError("private-content")), \
+                self.assertLogs(main.logger, "WARNING") as messages:
+            self.assertEqual(self.ask("a").status_code, 403)
+        self.assertIn("echoTurnCleanupFailed type=RuntimeError", str(messages.output))
+        self.assertNotIn("private-content", str(messages.output))
+
+    def test_terminal_rejection_cannot_be_retried_or_reused_as_context(self):
+        with patch.object(main, "_build_authorized_echo_context",
+                          side_effect=main.HTTPException(status_code=403, detail="denied")):
+            rejected = self.ask("a")
+        self.assertEqual(rejected.status_code, 403)
+        self.assertEqual(self.ask("a", retry=True).json(), dict(status="failed", retryable=False, shouldPlay=False))
+        self.assertEqual(self.ask("b", "补充", replacesTurnId="a").status_code, 409)
+        self.model.assert_not_called()
+        self.assertEqual(self.ask("c", "聊聊学校").status_code, 200)
+        self.assertEqual(self.model.call_args.kwargs["recent_turns"], [])
+
     def test_text_launch_classification_is_optional_immutable_and_not_part_of_identity(self):
         repo = self.store.owner_truth_echo_conversation_context_repository()
         def ask(turn, kind, channel="text"):

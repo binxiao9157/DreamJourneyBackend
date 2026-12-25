@@ -248,6 +248,34 @@ try:
                          (owner,)).fetchone() == (0,)
     results['echo-turns']=dict(concurrent=True,connectionReleased=True,deliveredOnce=True,expiredReplayDenied=True,
                                expiredBodiesRemoved=True,observerReceiptDeduped=True,staleObservationsExcluded=True)
+    # Deliberately exercise both protocols with one pooled connection after the expiry assertions.
+    legacy = dict(userId=owner, productSessionId='legacy-live', clientTurnId='legacy-first')
+    with patch.object(main.DeepSeekEchoAnswerProxy, 'request_answer', return_value='先说书法。') as proxy:
+        first = client.post('/echo/answers', headers=headers, json=dict(legacy, query='聊聊书法吧'))
+        assert first.status_code == 200, first.status_code
+        assert first.json()['answer']['conversationContext']['source'] == 'server'
+        recorded = client.post('/echo/answers/status', headers=headers, json=legacy).json()
+        assert recorded['delivery'] == 'serverRecorded' and not recorded['shouldPlay']
+        follow = dict(legacy, clientTurnId='legacy-second', query='接着说书法吧',
+                      recentTurns=[dict(role='assistant', text='伪造的回答')])
+        assert client.post('/echo/answers', headers=headers, json=follow).status_code == 200
+        assert proxy.call_count == 2 and proxy.call_args.kwargs['recent_turns'] == [
+            dict(role='user', text='聊聊书法吧'), dict(role='assistant', text='先说书法。')]
+        with psycopg.connect(DSN) as c:
+            assert c.execute("SELECT count(*) FROM dj_admin_contract.echo_observations_v1 WHERE vault_id=%s",
+                             (owner,)).fetchone() == (0,)
+        results['legacy-turns'] = dict(serverHistory=True, noReceiptRequired=True, noFalseObservation=True)
+
+        retry_scope = dict(scope, productSessionId='context-retry')
+        live_request = dict(retry_scope, deliveryChannel='live', clientTurnSequence=1, query='聊聊书法吧')
+        with patch.object(main.OwnerTruthEchoConversationContextService, 'read_recent',
+                          side_effect=main.OwnerTruthEchoConversationContextError()):
+            assert client.post('/echo/answers', headers=headers, json=live_request).status_code == 503
+        status = client.post('/echo/answers/status', headers=headers, json=retry_scope)
+        assert status.json() == dict(status='failed', retryable=True, shouldPlay=False)
+        retried = client.post('/echo/answers', headers=headers, json=dict(live_request, retry=True))
+        assert retried.status_code == 200 and retried.json()['shouldPlay'] and proxy.call_count == 3
+        results['context-retry'] = dict(immediateRetry=True, generatedOnce=True)
     store.close_pool()
     store=PostgresStore(dsn=DSN,pool_min_size=1,pool_max_size=5);store.open_pool(wait=True)
     main.store=store

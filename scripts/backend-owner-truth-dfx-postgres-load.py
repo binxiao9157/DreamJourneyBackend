@@ -463,6 +463,11 @@ def prepare_review_fixture(
     candidate_ids: list[str] = []
     with psycopg.connect(dsn) as connection:
         with connection.cursor() as cursor:
+            # Synthetic owners follow the same occupied-seat guard as real registrations.
+            cursor.execute(
+                "INSERT INTO registration_records(kind, id, payload) VALUES ('seats', %s, %s)",
+                (owner, Jsonb({"status": "occupied", "source": "dfx-review-fixture"})),
+            )
             cursor.execute(
                 """
                 INSERT INTO users (id, phone, nickname, payload)

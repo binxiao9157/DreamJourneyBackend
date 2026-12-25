@@ -79,6 +79,10 @@ class OwnerTruthFormalMemoryConflict(OwnerTruthFormalMemoryError):
     """A command is stale or conflicts with an immutable prior command."""
 
 
+class OwnerTruthFormalMemoryPreviewRequired(OwnerTruthFormalMemoryConflict):
+    """An older editor attempted a direct V5 write without a reviewed proposal."""
+
+
 class OwnerTruthFormalMemoryAccessDenied(OwnerTruthFormalMemoryError):
     """The requested memory does not belong to this active Owner Vault."""
 
@@ -1085,6 +1089,10 @@ class OwnerTruthFormalMemoryService:
         )
         if isinstance(prepared, OwnerTruthFormalMemoryCorrectionResult):
             return prepared
+        if (command.content_schema_version == OWNER_TRUTH_SCHEMA_VERSION_V5
+                and command.expected_change_set_id is None and command.expected_proposal_hash is None
+                and command.expected_memory_revision is None):
+            raise OwnerTruthFormalMemoryPreviewRequired("V5 revision requires a confirmed preview")
         candidate, preview = self._preview(
             context=context, command=command, target=prepared, review_command=review_command,
             repository=review_repository,

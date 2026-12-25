@@ -74,6 +74,19 @@ class LiveRecoveryTests(unittest.TestCase):
         fragments = build_live_memory_evidence_catalog(turns)
         self.assertEqual([(f["turnIndex"], f["text"]) for f in fragments], [(1, texts[0])])
 
+    def test_correction_with_withdrawal_masks_both_versions_and_respects_quotes(self):
+        from app.services.owner_truth_live_memory_support import live_support_turns
+        texts = ["我住在上海。", "我说错了，我住在苏州，这句别记。"]
+        for i in (2, 1):
+            self.receipt(i, text=texts[i - 1], ownerText=texts[i - 1])
+        self.assertEqual(set(self.record["excludedTurns"]), {"1", "2"})
+        turns = [dict(index=i, role="user", text=t) for i, t in enumerate(texts, 1)]
+        self.assertEqual(live_support_turns(turns), [])
+        turns[1]["text"] = "我说错了，我喜欢阅读。我住在苏州，这句别记。"
+        self.assertEqual(live_support_turns(turns), [dict(turns[1], text="我喜欢阅读。")])
+        turns[1]["text"] = "我说错了，老师说“这句别记”。"
+        self.assertEqual(live_support_turns(turns), [dict(turns[1], text="老师说“这句别记”。")])
+
     def test_mixed_owner_exclusion_retains_only_the_identified_fragment(self):
         from app.domain.owner_truth.echo_exclusions import usable_turns
         text = "我很喜欢读书。我住在海边，这句别记。"

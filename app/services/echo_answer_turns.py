@@ -182,7 +182,8 @@ class EchoTurn:
         if row["state"] == "processing" and now.timestamp() >= body["deadline"]:
             row["state"] = "failed"
             body["failureKind"] = "timeout"
-        result = dict(status=row["state"], shouldPlay=False, retryable=row["state"] == "failed")
+        result = dict(status=row["state"], shouldPlay=False,
+                      retryable=row["state"] == "failed" and body.get("failureKind") != "rejected")
         if row["state"] == "answered":
             result.update(answer=body["answer"], delivery=body.get("delivery"))
         return result
@@ -202,7 +203,7 @@ class EchoTurn:
                 snapshot = repo.append_exchange(
                     context=self.context, product_session_id=self.session, request_id=row["client_turn_id"],
                     user_text=body.get("combined", body["query"]),
-                    assistant_text=answer["text"] if body["delivery"] in ("displayed", "completed") else "",
+                    assistant_text=answer["text"] if body["delivery"] in ("displayed", "completed", "serverRecorded") else "",
                     evidence=tuple(body["evidence"]), expected_revision=answer["conversationContext"]["revision"],
                     reset=body.get("contextGap", False), previous_turn_id=body.get("previousTurnId"))
             body["summary"] = snapshot.public_summary(source="server")
@@ -213,8 +214,10 @@ class EchoTurn:
 
     def begin(self, query, payload, *, launch_kind=None):
         from app.domain.owner_truth.echo_exclusions import owner_instruction
-        channel = payload.get("deliveryChannel", "text")
-        if channel not in ("text", "live"):
+        # Before delivery receipts, clients sent both IDs but no channel. Keep the
+        # same admission and revocation fences without fabricating playback metrics.
+        channel = payload.get("deliveryChannel", "legacy")
+        if "deliveryChannel" in payload and channel not in ("text", "live"):
             _deny("invalidDeliveryChannel", 400)
         parent = _id(payload["replacesTurnId"]) if "replacesTurnId" in payload else None
         sequence = payload.get("clientTurnSequence")
@@ -279,7 +282,8 @@ class EchoTurn:
                         and not invalid_evidence(self.store, self.context, previous.get("evidence", ()))):
                     body["asked"] = previous["asked"]
                 if parent and not instruction:
-                    if previous.get("delivery") or owner_instruction(previous["query"])[0]:
+                    if (previous.get("delivery") or previous.get("failureKind") == "rejected"
+                            or owner_instruction(previous["query"])[0]):
                         _deny("echoReplacementChanged")
                     body["parent"] = previous.get("combined", previous["query"])
                     query = body["parent"] + "；补充：" + query
@@ -287,6 +291,7 @@ class EchoTurn:
                         _deny("echoSupplementTooLong", 400)
                     body["combined"] = query
                 elif (previous and not body.get("contextGap")
+                      and previous.get("failureKind") != "rejected"
                       and previous.get("delivery") in (None, "started")
                       and not invalid_evidence(self.store, self.context, previous.get("evidence", ()))):
                     # Admitting the next turn closes the previous delivery window.
@@ -313,10 +318,20 @@ class EchoTurn:
             body.update(attempt=self.attempt, deadline=now.timestamp() + 120)
         return None
 
+    def _owns_attempt(self, row, last):
+        return (row and row["ordinal"] == last["ordinal"] and row["state"] == "processing"
+                and row["body"]["attempt"] == self.attempt)
+
+    def fail_attempt(self, *, retryable):
+        # A later attempt may already own this ID after a timeout or cancellation.
+        with self.locked() as (row, last, _, _):
+            if self._owns_attempt(row, last):
+                row["state"] = "failed"
+                row["body"]["failureKind"] = "unavailable" if retryable else "rejected"
+
     def finish(self, answer, *, failed=False, record_citations=None):
         with self.locked() as (row, last, _, now):
-            if (not row or row["ordinal"] != last["ordinal"] or row["state"] != "processing"
-                    or row["body"]["attempt"] != self.attempt):
+            if not self._owns_attempt(row, last):
                 _deny("echoTurnSuperseded")
             timed_out = now.timestamp() >= row["body"]["deadline"]
             if failed or timed_out:
@@ -330,6 +345,13 @@ class EchoTurn:
                 answer["answerId"] = record_citations()
             row["state"] = "answered"
             row["body"].update(answer=answer, evidence=list(self.evidence))
+            if row["body"]["channel"] == "legacy":
+                if answer["provider"] == "safety-policy":
+                    row["body"]["delivery"] = "withheld"
+                else:
+                    row["body"]["delivery"] = "serverRecorded"
+                    self._sync(row)
+                    answer["conversationContext"] = row["body"]["summary"]
             return dict(status="answered", shouldPlay=row["body"]["channel"] == "live", answer=answer)
 
     def deliver(self, payload, *, first_output_ms=None, speech_end_ms=None, end_reason=None):

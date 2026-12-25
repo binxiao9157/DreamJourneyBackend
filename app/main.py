@@ -548,6 +548,7 @@ from app.services.owner_truth_formal_memory import (
     OwnerTruthFormalMemoryCursor,
     OwnerTruthFormalMemoryError,
     OwnerTruthFormalMemoryFacetFilter,
+    OwnerTruthFormalMemoryPreviewRequired,
     OwnerTruthFormalMemoryQuery,
     OwnerTruthFormalMemoryService,
 )
@@ -3436,6 +3437,11 @@ def _owner_truth_formal_memory_http_error(
 ) -> HTTPException:
     if isinstance(error, OwnerTruthFormalMemoryAccessDenied):
         return HTTPException(status_code=403, detail={"code": "ownerTruthFormalMemoryDenied"})
+    if isinstance(error, OwnerTruthFormalMemoryPreviewRequired):
+        return HTTPException(status_code=409, detail={
+            "code": "ownerTruthFormalMemoryPreviewRequired", "retryable": False,
+            "message": "本次修改未保存。请升级到最新版本，在预览变更后再确认保存。",
+        })
     if isinstance(error, OwnerTruthFormalMemoryConflict):
         return HTTPException(status_code=409, detail={"code": "ownerTruthFormalMemoryConflict"})
     return HTTPException(status_code=400, detail={"code": "ownerTruthFormalMemoryInvalid"})
@@ -18254,6 +18260,10 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
     turn = None
     if "deliveryChannel" in payload and not (product_session_id and client_turn_id and text_session_context):
         raise HTTPException(400, detail="personal turn identity required")
+    if "deliveryChannel" not in payload and (
+        {"retry", "clientTurnSequence", "previousTurnId", "replacesTurnId"} & payload.keys()
+    ):
+        raise HTTPException(400, detail="deliveryChannel required for ordered turns")
     if text_session_context and product_session_id and client_turn_id:
         turn = EchoTurn(store, text_session_context, payload)
         try:
@@ -18266,6 +18276,27 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
         if turn.parent_query:
             query = turn.parent_query + "；补充：" + query
             payload["query"] = query
+    try:
+        return _generate_echo_answer(request, payload, query, owner_subject_id, owner_truth_audit_context,
+                                     text_session_context, product_session_id, client_turn_id, turn)
+    except Exception as error:
+        if turn is not None:
+            retryable = (not isinstance(error, HTTPException) or error.status_code >= 500
+                         or error.status_code in (408, 429))
+            try:
+                turn.fail_attempt(retryable=retryable)
+            except Exception as cleanup_error:
+                # Preserve the original response. A database outage leaves the bounded lease as fallback.
+                logger.warning("echoTurnCleanupFailed type=%s", type(cleanup_error).__name__)
+        raise
+
+
+def _generate_echo_answer(
+    request: Request, payload: Dict[str, Any], query: str, owner_subject_id: str,
+    owner_truth_audit_context: Optional[OwnerTruthCommandContext],
+    text_session_context: Optional[OwnerTruthCommandContext],
+    product_session_id: str, client_turn_id: str, turn: Optional[EchoTurn],
+) -> JSONResponse:
     text_conversation_context = None
     if product_session_id:
         # A product session is always a server-owned conversation. Never let
@@ -18299,7 +18330,7 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-    instruction = owner_instruction(query)[0] if text_conversation_context is not None else None
+    instruction, retained = owner_instruction(query) if text_conversation_context is not None else (None, "")
     clarify = turn is not None and not instruction and needs_reference_clarification(query, recent_turns)
     retrieval_query = query
     if text_conversation_context is not None and not instruction:
@@ -18425,7 +18456,8 @@ def answer_echo_question(request: Request, payload: Dict[str, Any]) -> JSONRespo
             "exclude": "这段不再用于后续回响，不会删除已有记忆。",
             "previous": ("还没找到上一句，请确认要跳过的内容。" if turn and turn.missing_previous
                          else "我会跳过刚才那句，不会删除已有记忆。"),
-            "correct": "我们按这次的更正继续，已有记忆需要你另行确认修改。",
+            "correct": ("我们按这次的更正继续，已有记忆需要你另行确认修改。" if retained
+                        else "我会跳过这次更正和原来的说法，不会删除已有记忆。"),
             "clarify": "你指的是哪段内容？删除已有记忆需要你确认。",
         }[instruction]
     elif (provider_effects_allowed and owner_truth_retrieval_fallback

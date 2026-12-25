@@ -66,3 +66,13 @@ class LiveQueryIntentTests(unittest.TestCase):
         self.assertEqual(self.review(text, "query", [(self.draft, "unsupported")]), [])
         with self.assertRaisesRegex(LiveMemoryContractFailure, "evidenceInvalid"):
             self.review(text, "query", [(self.draft, "supported")])
+
+    def test_provider_votes_cannot_turn_a_question_to_the_assistant_into_a_fact(self):
+        draft = dict(self.draft, event="我2019年毕业", summary="我2019年毕业")
+        for text in ("你不记得我是哪年毕业的吗？", "你忘了我哪年毕业", "你想不起我的学校吗",
+                     "你不知道我几岁吗？", "我问过你哪年毕业吗？", "你不记得我的毕业学校了"):
+            with self.subTest(text=text):
+                self.assertEqual(self.review(text, "assertion", [(draft, "supported")]), [])
+        for fact in ("我不记得自己哪年毕业。", "我问过老师“我哪年毕业？”", "我忘了哪年毕业。"):
+            memory = dict(self.draft, summary=fact)
+            self.assertEqual(self.review(fact, "assertion", [(memory, "supported")]), [memory])
