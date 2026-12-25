@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import argparse
 import socket
-from time import perf_counter, sleep
+from time import perf_counter
 from typing import Any, Optional
 
+from app.async_effects.worker_lifecycle import WorkerDrainController, worker_drain
 from app.core.config import Settings
 from app.observability.operation_metrics import OperationMetricRecorder
 from app.services.owner_truth_memory_search_embedding_backfill import (
@@ -38,6 +39,7 @@ class OwnerTruthMemorySearchEmbeddingWorkerRuntime:
         lease_seconds: int = _DEFAULT_LEASE_SECONDS,
         retry_seconds: int = _DEFAULT_RETRY_SECONDS,
         operation_metric_recorder: OperationMetricRecorder | None = None,
+        drain: WorkerDrainController | None = None,
     ) -> None:
         self._settings = settings
         self._store = store
@@ -47,6 +49,7 @@ class OwnerTruthMemorySearchEmbeddingWorkerRuntime:
         )
         self._lease_seconds = max(1, min(900, int(lease_seconds)))
         self._retry_seconds = max(1, min(3_600, int(retry_seconds)))
+        self._drain = drain
         self._operation_metric_recorder = (
             operation_metric_recorder or self._make_metric_recorder()
         )
@@ -66,6 +69,9 @@ class OwnerTruthMemorySearchEmbeddingWorkerRuntime:
                     limit=self._settings.owner_truth_memory_search_embedding_backfill_scan_limit,
                 )
             with self._unit_of_work(command_id="ownerTruthMemorySearchEmbeddingClaim"):
+                # The enqueue transaction may have taken a while. No lease is held yet.
+                if self._drain is not None and self._drain.stop_requested:
+                    return self._payload(status="idle", reason="workerShutdownRequested")
                 tasks = self._repository().claim_batch(
                     worker_id=self._worker_id,
                     model=model,
@@ -260,28 +266,31 @@ def main(argv: Optional[list[str]] = None) -> int:
     args = _parser().parse_args(argv)
     settings = Settings.from_env()
     store = make_store(settings)
-    open_store(store, wait=True)
-    try:
-        worker = OwnerTruthMemorySearchEmbeddingWorkerRuntime(
-            settings=settings,
-            store=store,
-            worker_id=args.worker_id,
-            lease_seconds=args.lease_seconds,
-            retry_seconds=args.retry_seconds,
-        )
-        poll_seconds = (
-            float(args.poll_seconds)
-            if args.poll_seconds is not None
-            else max(0.1, float(settings.owner_truth_worker_poll_seconds))
-        )
-        while True:
-            result = worker.run_once()
-            print({key: value for key, value in result.items() if key != "workerId"})
-            if not args.loop:
-                return 0 if result["status"] not in {"blocked", "lost"} else 2
-            sleep(poll_seconds)
-    finally:
-        close_store(store)
+    with worker_drain(loop=args.loop) as drain:
+        try:
+            open_store(store, wait=True)
+            worker = OwnerTruthMemorySearchEmbeddingWorkerRuntime(
+                settings=settings,
+                store=store,
+                worker_id=args.worker_id,
+                lease_seconds=args.lease_seconds,
+                retry_seconds=args.retry_seconds,
+                drain=drain,
+            )
+            poll_seconds = (
+                float(args.poll_seconds)
+                if args.poll_seconds is not None
+                else max(0.1, float(settings.owner_truth_worker_poll_seconds))
+            )
+            while not drain.stop_requested:
+                result = worker.run_once()
+                print({key: value for key, value in result.items() if key != "workerId"})
+                if not args.loop:
+                    return 0 if result["status"] not in {"blocked", "lost"} else 2
+                drain.wait_for_stop(poll_seconds)
+        finally:
+            close_store(store)
+    return 0
 
 
 if __name__ == "__main__":  # pragma: no cover

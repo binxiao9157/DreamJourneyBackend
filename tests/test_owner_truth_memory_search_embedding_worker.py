@@ -1,12 +1,17 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 from dataclasses import replace
+from io import StringIO
+import signal
 import unittest
+from unittest.mock import patch
 
+from app.async_effects import owner_truth_memory_search_embedding_worker as worker_module
 from app.async_effects.owner_truth_memory_search_embedding_worker import (
     OwnerTruthMemorySearchEmbeddingWorkerRuntime,
 )
+from app.async_effects.worker_lifecycle import WorkerDrainController
 from app.core.config import Settings
 from app.services.owner_truth_memory_search_embedding_backfill import (
     OwnerTruthMemorySearchEmbeddingCompletion,
@@ -111,6 +116,44 @@ class OwnerTruthMemorySearchEmbeddingWorkerTests(unittest.TestCase):
             owner_truth_memory_search_projection_worker_enabled=True,
             owner_truth_memory_search_embedding_worker_enabled=True,
         )
+
+    def test_loop_stops_before_claim_or_after_settling_the_current_batch(self) -> None:
+        previous = signal.getsignal(signal.SIGINT)
+        for phase in ("enqueue", "complete", "retry"):
+            repository = _Repository((self.task,))
+            store = _Store(repository)
+            provider = _Provider(store, fail=phase == "retry")
+            target, method = (
+                (repository, "enqueue_missing") if phase == "enqueue"
+                else (provider, "embed_documents")
+            )
+            original = getattr(target, method)
+
+            def request_stop(**kwargs):
+                signal.raise_signal(signal.SIGINT)
+                return original(**kwargs)
+
+            output = StringIO()
+            with (
+                self.subTest(phase=phase),
+                patch.object(Settings, "from_env", return_value=self.settings),
+                patch.object(worker_module, "make_store", return_value=store),
+                patch.object(worker_module, "build_configured_embedding_provider", return_value=provider),
+                patch.object(worker_module, "close_store") as close,
+                patch.object(target, method, side_effect=request_stop),
+                patch.object(repository, "claim_batch", wraps=repository.claim_batch) as claim,
+                patch.object(WorkerDrainController, "wait_for_stop", autospec=True) as wait,
+                redirect_stdout(output),
+            ):
+                wait.side_effect = lambda drain, _: self.assertTrue(drain.stop_requested)
+                self.assertEqual(worker_module.main(["--loop", "--worker-id", "private-id"]), 0)
+                self.assertEqual(claim.call_count, int(phase != "enqueue"))
+                self.assertEqual(len(repository.completed), int(phase == "complete"))
+                self.assertEqual(len(repository.retried), int(phase == "retry"))
+                self.assertNotIn("private-id", output.getvalue())
+                self.assertIn('"status": "drained"', output.getvalue())
+                close.assert_called_once_with(store)
+                self.assertEqual(signal.getsignal(signal.SIGINT), previous)
 
     def test_provider_is_called_outside_transactions_and_completion_is_bounded(self) -> None:
         repository = _Repository((self.task,))

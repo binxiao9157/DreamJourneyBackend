@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import argparse
-from time import perf_counter, sleep
+from time import perf_counter
 from typing import Any
 
+from app.async_effects.worker_lifecycle import WorkerDrainController, worker_drain
 from app.core.config import Settings
 from app.services.narrative_generation import (
     NarrativeGenerationProcessor,
@@ -119,11 +120,11 @@ class NarrativeGenerationWorkerRuntime:
             # Metrics must never alter a private writing outcome.
             return
 
-    def run_loop(self) -> None:
-        while True:
+    def run_loop(self, drain: WorkerDrainController) -> None:
+        while not drain.stop_requested:
             processed = self.run_once()
             if processed == 0:
-                sleep(self.settings.owner_truth_worker_poll_seconds)
+                drain.wait_for_stop(self.settings.owner_truth_worker_poll_seconds)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -138,16 +139,17 @@ def main(argv: list[str] | None = None) -> int:
     if not settings.narrative_generation_worker_enabled:
         raise SystemExit("NARRATIVE_GENERATION_WORKER_ENABLED is false")
     store = make_store(settings)
-    open_store(store)
-    try:
-        worker = NarrativeGenerationWorkerRuntime(store, settings)
-        if args.loop:
-            worker.run_loop()
-            return 0
-        worker.run_once()
-        return 0
-    finally:
-        close_store(store)
+    with worker_drain(loop=args.loop) as drain:
+        try:
+            open_store(store)
+            worker = NarrativeGenerationWorkerRuntime(store, settings)
+            if args.loop:
+                worker.run_loop(drain)
+            else:
+                worker.run_once()
+        finally:
+            close_store(store)
+    return 0
 
 
 if __name__ == "__main__":

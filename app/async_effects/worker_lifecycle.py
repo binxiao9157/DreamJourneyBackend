@@ -8,22 +8,34 @@ and exits before claiming another lease.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import json
 import signal
 from threading import Event, Lock, Thread, current_thread, main_thread
+from time import monotonic, sleep
 from types import FrameType
-from typing import Callable, Optional
+from typing import Callable, Iterator, Optional
 
 
 class WorkerDrainController:
     """Turn a process stop signal into a bounded drain request."""
 
     def __init__(self) -> None:
-        self._stop_requested = Event()
+        self._stop_requested = False
         self._previous_handlers: dict[int, signal.Handlers] = {}
 
     @property
     def stop_requested(self) -> bool:
-        return self._stop_requested.is_set()
+        return self._stop_requested
+
+    def wait_for_stop(self, timeout: float) -> None:
+        """Bound shutdown latency even when the configured poll delay is long."""
+        deadline = monotonic() + timeout
+        while not self.stop_requested:
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                break
+            sleep(min(remaining, 0.1))
 
     def install(self) -> None:
         """Install handlers only for the CLI's main thread.
@@ -46,7 +58,22 @@ class WorkerDrainController:
         self._previous_handlers.clear()
 
     def _request_drain(self, _signum: int, _frame: Optional[FrameType]) -> None:
-        self._stop_requested.set()
+        # Signal handlers can interrupt a wait on the same thread. Never take a lock here.
+        self._stop_requested = True
+
+
+@contextmanager
+def worker_drain(*, loop: bool) -> Iterator[WorkerDrainController]:
+    """Keep signal handlers active through cleanup; only report a successful drain."""
+    drain = WorkerDrainController()
+    try:
+        if loop:
+            drain.install()
+        yield drain
+        if drain.stop_requested:
+            print(json.dumps({"mode": "run", "status": "drained", "reason": "workerShutdownRequested"}))
+    finally:
+        drain.restore()
 
 
 class WorkerLeaseHeartbeat:
@@ -119,4 +146,4 @@ class WorkerLeaseHeartbeat:
                 self._heartbeat_count += 1
 
 
-__all__ = ["WorkerDrainController", "WorkerLeaseHeartbeat"]
+__all__ = ["WorkerDrainController", "WorkerLeaseHeartbeat", "worker_drain"]
