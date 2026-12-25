@@ -1770,6 +1770,74 @@ class OwnerTruthCandidateExtractionWorkerTests(unittest.TestCase):
         self.assertEqual(raised.exception.stage, "supportValidate")
         self.assertEqual(raised.exception.reason, "factOmitted")
 
+    def test_live_support_keeps_scoped_refusal_but_drops_withdrawn_turn(self):
+        from app.domain.owner_truth.echo_exclusions import usable_turns
+        from app.services.owner_truth_live_recovery import snapshot_envelope
+
+        for facts, unsafe, safe in (
+            (["我给母亲转了五百元，金额别记。"], "我给母亲转了500元。", "我给母亲转了钱。"),
+            (["我给母亲转了五百元。", "金额别记。"], "我给母亲转了500元。", "我给母亲转了钱。"),
+            (["我把玉坠放进了木匣里，不过存放位置别记。"], "我把玉坠放进了木匣里。", "我收起了玉坠。"),
+        ):
+            with self.subTest(facts=facts):
+                turns = [dict(index=i, role="user", text=text, captureMode="live")
+                         for i, text in enumerate([*facts, "我住在南昌。", "上一句别记。"], 1)]
+                text, metadata = snapshot_envelope(turns, dict(captureMode="live", sourcePolicy="userEvidenceOnly"))
+                organizer = _RecordingLiveMemoryOrganizer([
+                    dict(memoryKind="experience", summary=summary, sourceTurnIndices=[1], facets=_facets())
+                    for summary in (unsafe, safe)
+                ])
+                extractor = ModelAssistedOwnerTruthLiveConversationExtractor(
+                    settings=Settings(owner_truth_live_memory_organization_enabled=True), organizer=organizer,
+                )
+                command = extractor.extract(
+                    intent=self.intent, source=OwnerTruthCandidateExtractionInput(
+                        source_content_hash=_digest(text), source_text=text, source_metadata=metadata,
+                    ),
+                )
+                self.assertEqual([t["text"] for t in organizer.turns], facts)
+                self.assertEqual([p.content["event"] for p in command.proposals], [safe])
+                if len(facts) == 1:
+                    self.assertEqual(usable_turns(turns), [])
+                    self.assertEqual(usable_turns(turns, for_memory=True), [])
+
+    def test_empty_filtered_digest_never_falls_back_to_the_original_live_source(self):
+        turns = [dict(index=1, role="user", text="我给母亲转了五百元，金额别记。")]
+        text = turns[0]["text"]
+        result = DeterministicOwnerTruthCandidateExtractor().extract(
+            intent=self.intent, source=OwnerTruthCandidateExtractionInput(
+                source_content_hash=_digest(text), source_text=text,
+                source_metadata=dict(sourcePolicy="userEvidenceOnly", conversationTurns=turns),
+            ),
+        )
+        self.assertEqual(result.proposals, ())
+
+    def test_evidence_catalog_keeps_each_shard_of_a_repeated_turn_index(self):
+        from app.services.owner_truth_live_memory_support import build_live_memory_evidence_catalog
+
+        texts = ["我修好了门锁。", "我把玉坠收起来了，存放位置别记。"]
+        fragments = build_live_memory_evidence_catalog([dict(index=1, role="user", text=t) for t in texts])
+        self.assertEqual([(f["turnOrdinal"], f["text"]) for f in fragments], list(enumerate(texts)))
+        self.assertEqual([f["textHash"] for f in fragments], [_digest(t) for t in texts])
+
+    def test_question_fragment_cannot_borrow_other_evidence_in_the_same_turn(self):
+        from app.services.owner_truth_live_memory_support import (
+            build_live_memory_evidence_catalog, validate_live_memory_support_with_coverage,
+        )
+        turns = [dict(index=1, role="user", text="我是哪年毕业的？我喜欢游泳。")]
+        fragments = build_live_memory_evidence_catalog(turns)
+        memories = [
+            dict(memoryKind="experience", summary=claim, sourceTurnIndices=[1],
+                 evidenceFragmentIds=[fragment["evidenceId"]])
+            for claim, fragment in zip(("我2019年毕业。", "我喜欢游泳。"), fragments)
+        ]
+        proof = _RecordingLiveMemoryOrganizer(memories).request_support_review(turns=turns, memories=memories)
+        supported, assessments = validate_live_memory_support_with_coverage(
+            turns=turns, memories=memories, review=proof,
+        )
+        self.assertEqual(supported, [memories[1]])
+        self.assertEqual(assessments, proof["turnAssessments"])
+
     def test_wrong_semantic_support_never_promotes_owner_question(self):
         from app.services.owner_truth_live_memory_support import validate_live_memory_support_with_coverage
         supported, assessments = validate_live_memory_support_with_coverage(

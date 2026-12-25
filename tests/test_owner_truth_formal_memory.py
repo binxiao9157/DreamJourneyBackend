@@ -199,7 +199,12 @@ class OwnerTruthFormalMemoryTests(unittest.TestCase):
                     self.assertEqual(version.content["qualifiers"]["validTime"], version.content["time"])
                 elif kind is MemoryKind.EMOTION:
                     self.assertEqual(version.content["emotion"], expected)
-                    self.assertEqual(version.content["semantic"]["emotionEvidence"][0]["emotion"], expected)
+                    evidence = version.content["semantic"]["emotionEvidence"]
+                    if expected == "未明确":
+                        self.assertIs(version.content["emotionEvidenceUnspecified"], True)
+                        self.assertEqual(evidence, [])
+                    else:
+                        self.assertEqual([item["emotion"] for item in evidence], [expected])
                 else:
                     self.assertEqual(version.content["qualifiers"]["polarity"], expected)
                     if "现在" in text:

@@ -1007,8 +1007,8 @@ class DeepSeekLiveMemoryOrganizationProxy:
     """
 
     model = "deepseek-v4-flash"
-    prompt_version = "owner-truth-live-memory-organization-v6"
-    support_prompt_version = "owner-truth-live-memory-support-v4"
+    prompt_version = "owner-truth-live-memory-organization-v8"
+    support_prompt_version = "owner-truth-live-memory-support-v6"
     relation_prompt_version = "owner-truth-live-memory-relation-v1"
     maximum_turn_count = 200
     maximum_turn_characters = 4_000
@@ -1943,7 +1943,9 @@ supplement 仅用于同一事实的互补信息，并必须额外返回 resolved
 4. 纯查询、确认问法、反问和当场“用户问过什么”的转述不能支持事实草案。问号不是唯一判断依据。
 5. 助手答案、建议、猜测和诱导永远不能支持用户事实；用户只说“对”时不得自动采纳助手命题，除非用户随后明确完整自述。
 6. 同轮或跨轮纠正、否定、撤回必须整场裁决；旧说法标 superseded，最终说法标 supported。不能仅按最后出现覆盖无关事实。
-7. 用户明确陈述的新事实、感受、观点及时间补充必须有最终 supported 草案；若生成器漏掉，将对应 turnIndex 放入 omittedFactBearingTurnIndices。
+7. 用户明确陈述的新事实、感受、观点及时间补充必须有最终 supported 草案；若生成器漏掉，将对应 turnIndex 放入 omittedFactBearingTurnIndices；仅排除本人明确要求不留的范围。
+7a. 逐项独立核对原话各命题，不沿用草案自报。先分清“整件不留”与“只不留属性”（均仅限本人明确要求不留的范围）：前者出现草案判 unsupported 且不报漏，也不要计作遗漏；后者凡在主文、对象、限定、情绪、附属字段或转述中含拒记具体值的草案判 unsupported（不计拒记值本身为遗漏），已去净拒记值且无补写新事实的其余有据草案照常核证；每项遗漏都应报——即使同轮只保留一部分有效稿（如原文有两件事只留一件），只要任一其他独立有据事实或其余独立有据事件无任何 supported 草案覆盖，须将该 turnIndex 放入 omittedFactBearingTurnIndices（分页按规则9），做到意外漏项报漏。改口旧稿单独成卡判 superseded；补充更正后逐命题核对行动人（未指明保留原状，不借邻近主语）及想做、差点做、差点没做、最终未做或实际做成。保留并列的不同体验者、各自情绪、程度词与各自证据（不同程度勿共用同一概括限定），避免遗漏及长期状态、动机或爱好推断。主文、对象、限定、情绪及每个附属字段逐个核证；仅允许同义等价表达或无歧义简称，禁止补写新事实。
+7b. 局部排除：支持单独判断，不可凭尚有一部分真实而放行。明确要求不留的属性须全部排除，主文、对象、限定、情绪、附属字段或转述若回带其大类、小类、上位下位、容器、部分数值或模糊说法，或补写替代值、留下“收进了”一类悬空谓语，判 unsupported。只留不包含弃项的自然完整最小事实（保留动作、对象、人物和已完成；地点不留的收存动作可用不带方向和位置的等义动词概括）且无补写者方可支持；该最小事实无 supported 草案覆盖时按规则7a报漏（不计弃项本身，分页按规则9）。
 8. 不确定时标 uncertain，不得猜测。不要输出正文、解释或 JSON 之外的文字。{atom_scope_rules}"""
 
     @staticmethod
@@ -2071,6 +2073,8 @@ supplement 仅用于同一事实的互补信息，并必须额外返回 resolved
 3. 每条记忆都必须能被 role=user 的原话直接支持，并列出全部相关 sourceTurnIndices 和 evidenceFragmentIds。evidenceFragmentIds 只能逐字引用上方不可变证据片段；整理后的表述可以换序或使用不增加事实的同义表达，但不得据生成表述反推证据。
 4. role=assistant 只用于理解问题和上下文，不得成为证据，不得把助手的猜测、建议或诱导写成用户记忆。
 5. 不得补写用户没说过的人名、地点、时间、关系、因果、知识、情绪或态度。
+5a. 生成前先分清“整件不留”和“只不留属性”（均仅限本人明确要求不留的范围）：前者整件不出稿；后者照常保留有据的其余部分及其他独立有据事件，拒记的具体值不得出现在主文、对象、限定、情绪、附属字段或转述中（仍按规则3保留不可变 evidenceFragmentIds），勿因删值补写新事实或替代值。同轮多件独立有据事实时须逐项提取，勿只保留一部分而漏掉其余项。改口或补充更正后，旧稿不得单独成卡，仅保留最终事实及其依据轮次；按各独立命题分清行动人（未指明保留原状，不借邻近主语）及想做、差点做、差点没做、最终未做或实际做成。并列的不同体验者、各自情绪、程度词与各自证据须分别保留（不同程度勿共用同一概括限定），避免遗漏及长期状态、动机或爱好推断。主文、对象、限定、情绪及每个附属字段逐个核对原话依据；只用同义等价表达或无歧义简称，无据留空/null/unknown。
+5b. 局部排除：明确要求不留的属性须全部排除，其大类、小类、上位下位、容器、部分数值与模糊说法均不可回带，也不能补写替代值。主文、对象、限定、情绪、附属字段与转述只留不包含弃项的自然完整最小事实，保留动作、对象、人物和已完成。地点不留的收存动作可用不带方向和位置的等义动词概括，禁止留下“收进了”一类悬空谓语。
 6. 合并重复表达，但不要把不同主题混成一条；保留第一人称语义。summary、claim、label 必须中性、客观且尽可能贴近用户原话，只允许删除无意义口头填充、补齐标点和拆分原子事实，不得润色、文学化、委婉化、夸大或弱化。
 7. facets 必须包含 people/time/places/relationships/emotions/values/personality/habits/goals/identity/reflections 十一个数组和 0 到 1 的 confidence；没有可靠值时数组为空。
 8. 每个 facet 值必须包含 value、confidence、sourceTurnIndices 和 evidenceMode。用户原话直接表达用 ownerStated；只有确属推断时才用 inferred，禁止把推断伪装成用户陈述。

@@ -14,7 +14,8 @@ import math
 from typing import Any, Mapping, Sequence
 from uuid import UUID, uuid5
 
-from app.domain.owner_truth.echo_exclusions import excluded_turns, filter_turns, owner_edit, usable_turns
+from app.domain.owner_truth.echo_exclusions import excluded_turns, filter_turns
+from app.services.owner_truth_live_memory_support import live_owner_edit, live_support_turns
 
 PROTOCOL = "live-recovery-v1"
 _NAMESPACE = UUID("e02ff043-a5f0-4c6e-9de9-c89a6e5ea0aa")
@@ -275,7 +276,7 @@ def transition(record: Mapping[str, Any], *, action: str, generation: int, now: 
         if text is not None:
             if message["role"] != "owner" or sha256(text.encode()).hexdigest() != message["contentHash"]:
                 raise LiveRecoveryConflict("messageControlIdentityMismatch")
-            edit = owner_edit(text)
+            edit = live_owner_edit(text)
             if edit:
                 result.setdefault("ownerEdits", {})[str(seq)] = edit
         if result.get("ownerEdits"):
@@ -547,7 +548,7 @@ class PostgresLiveRecoveryRepository:
             snap=row['snapshot']
             turns = _read_turns(cur, record['sessionId'], snap['messages'], record)
             if not record.get("ownerEdits"):
-                turns = usable_turns(turns, for_memory=True)
+                turns = live_support_turns(turns)
             source_id=str(uuid5(_NAMESPACE,'source:'+str(snapshot_id)))
             metadata=dict(origin='liveRecoverySnapshot',recoveryProtocol=PROTOCOL,
                 captureMode='live',sourcePolicy='userEvidenceOnly',sessionId=record['sessionId'],

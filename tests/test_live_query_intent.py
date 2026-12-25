@@ -23,7 +23,7 @@ class LiveQueryIntentTests(unittest.TestCase):
         self.assertIn("定位线索", prompt)
         self.assertIn("独立陈述", prompt)
         self.assertIn("过去向他人提问", prompt)
-        self.assertEqual(self.proxy.prompt_version, "owner-truth-live-memory-organization-v6")
+        self.assertEqual(self.proxy.prompt_version, "owner-truth-live-memory-organization-v8")
         self.assertEqual((body["temperature"], body["max_tokens"]), (0.1, 4096))
 
     def test_examine_source_before_nonempty_draft_and_preserve_real_facts(self):
@@ -35,7 +35,7 @@ class LiveQueryIntentTests(unittest.TestCase):
         self.assertIn("独立陈述", prompt)
         self.assertIn("过去向他人提问", prompt)
         self.assertIn("omittedFactBearingTurnIndices", prompt)
-        self.assertEqual(self.proxy.support_prompt_version, "owner-truth-live-memory-support-v4")
+        self.assertEqual(self.proxy.support_prompt_version, "owner-truth-live-memory-support-v6")
         for drafts in ([], [dict(self.draft, _atomIds=["a1"])]):
             other = self.proxy.build_support_prompt(self.turns, drafts)
             self.assertNotIn("先看原话", other)

@@ -61,6 +61,19 @@ class LiveRecoveryTests(unittest.TestCase):
         turns = [dict(index=i, role="user", text=text) for i, text in texts.items()]
         self.assertEqual(usable_turns(turns, for_memory=True), turns[:1])
 
+    def test_scoped_refusal_reaches_support_review_without_reinstating_a_withdrawn_turn(self):
+        from app.services.owner_truth_live_memory_support import build_live_memory_evidence_catalog, live_support_turns
+
+        texts = ["我给母亲转了五百元，金额别记。", "我去了南昌。", "上一句别记。"]
+        for i in (1, 3, 2):
+            self.receipt(i, text=texts[i - 1], ownerText=texts[i - 1])
+        self.assertEqual(set(self.record["excludedTurns"]), {"2", "3"})
+        self.assertNotIn("1", self.record["ownerEdits"])
+        turns = [dict(index=i, role="user", text=t) for i, t in enumerate(texts, 1)]
+        self.assertEqual(live_support_turns(turns), turns[:1])
+        fragments = build_live_memory_evidence_catalog(turns)
+        self.assertEqual([(f["turnIndex"], f["text"]) for f in fragments], [(1, texts[0])])
+
     def test_mixed_owner_exclusion_retains_only_the_identified_fragment(self):
         from app.domain.owner_truth.echo_exclusions import usable_turns
         text = "我很喜欢读书。我住在海边，这句别记。"

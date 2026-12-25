@@ -362,12 +362,27 @@ class PostgresOwnerTruthCandidateExtractionRepository:
             turns = source_turns(cursor, source["metadata"], record.source_ref.source_id)
             source_text = "\n".join(t["text"] for t in turns if t["role"] == "user")
         for candidate in record.candidate_records:
-            evidence_refs = candidate.payload.get("evidenceRefs") or []
-            span = evidence_refs[0].get("span") if evidence_refs else None
-            if not isinstance(span, Mapping) or int(span.get("end") or 0) > len(source_text):
+            evidence_refs = candidate.payload.get("evidenceRefs")
+            if not isinstance(evidence_refs, list) or not evidence_refs:
                 raise OwnerTruthCandidateExtractionConflict(
                     "candidate evidence span is not resolvable against the active Source"
                 )
+            previous_end = 0
+            for ref in evidence_refs:
+                span = ref.get("span") if isinstance(ref, Mapping) else None
+                if (
+                    not isinstance(span, Mapping)
+                    or ref.get("sourceId") != record.source_ref.source_id
+                    or type(ref.get("sourceVersion")) is not int
+                    or ref.get("sourceVersion") != record.source_ref.source_version
+                    or type(span.get("start")) is not int
+                    or type(span.get("end")) is not int
+                    or not previous_end <= span["start"] < span["end"] <= len(source_text)
+                ):
+                    raise OwnerTruthCandidateExtractionConflict(
+                        "candidate evidence span is not resolvable against the active Source"
+                    )
+                previous_end = span["end"]
 
     def _assert_existing_extraction(
         self,

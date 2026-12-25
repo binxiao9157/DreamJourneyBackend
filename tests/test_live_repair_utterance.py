@@ -90,9 +90,12 @@ class RepairUtteranceTests(unittest.TestCase):
         self.assertEqual(support.validate_live_memory_support(**data, responsibility_atom_ids=['owned-1']), data['memories'])
 
     def test_no_query_false_positive_in_unrelated_wording(self):
-        for text in ('我说错了，我问的是谁都知道的事情。', '我的问题是我说错了什么？'):
-            data = inputs(text)
-            self.assertEqual(support.validate_live_memory_support(**data), data['memories'])
+        data = inputs('我说错了，我问的是谁都知道的事情。')
+        self.assertEqual(support.validate_live_memory_support(**data), data['memories'])
+        # Not a repair instruction, but still a pure question, not an assertion.
+        data = inputs('我的问题是我说错了什么？')
+        self.assertIsNone(support._repair_context(data['turns'][0]['text']))
+        self.assertEqual(support.validate_live_memory_support(**data), [])
 
 
 class _RepairProvider(fixture._CappedLegacyProvider):

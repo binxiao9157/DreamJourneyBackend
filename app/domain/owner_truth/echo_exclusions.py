@@ -85,10 +85,10 @@ def filter_turns(turns, edits, excluded):
     return result
 
 
-def usable_turns(turns, *, for_memory=False):
+def usable_turns(turns, *, for_memory=False, edit_for=owner_edit):
     messages = {str(t["index"]): t for t in turns}
     edits = {k: edit for k, t in messages.items()
-             if t.get("role") == "user" and (edit := owner_edit(t.get("text") or ""))}
+             if t.get("role") == "user" and (edit := edit_for(t.get("text") or ""))}
     if not edits:
         return list(turns)
     excluded = excluded_turns(messages, edits)
