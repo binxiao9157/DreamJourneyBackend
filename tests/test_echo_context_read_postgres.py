@@ -295,6 +295,27 @@ class EchoContextReadPostgresTests(unittest.TestCase):
             self.assertEqual(current.revision, 3)
             self.assertEqual([t["text"] for t in current.prompt_turns], ["去游泳。", "好的。"])
 
+    def test_scoped_refusal_survives_duplicate_and_reopened_pool(self):
+        from app.services.owner_truth_echo_conversation_context import OwnerTruthEchoConversationContextService
+
+        session = str(uuid4())
+        history = OwnerTruthEchoConversationContextService(self.store)
+        history.record_answered_exchange(context=self.context, product_session_id=session,
+            request_id="1", user_text="我喜欢游泳。我给朋友转了五百元。", assistant_text="转了五百元。")
+        for _ in range(2):
+            with self.uow():
+                saved = self.store.owner_truth_echo_conversation_context_repository().append_exchange(
+                    context=self.context, product_session_id=session, request_id="2",
+                    user_text="金额别记。", assistant_text="", previous_turn_id="1")
+                self.assertEqual(saved.revision, 2)
+        reopened = PostgresStore(dsn=DSN, pool_min_size=1, pool_max_size=2)
+        self.addCleanup(reopened.close_pool)
+        reopened.open_pool(wait=True)
+        recent = OwnerTruthEchoConversationContextService(reopened).read_recent(
+            context=self.context, product_session_id=session)
+        self.assertEqual(recent.revision, 2)
+        self.assertEqual([turn["text"] for turn in recent.prompt_turns], ["我喜欢游泳。"])
+
     def test_delayed_first_post_is_fenced_across_transactions_even_after_cancellation(self):
         from fastapi import HTTPException
         from app.services.echo_answer_turns import EchoTurn

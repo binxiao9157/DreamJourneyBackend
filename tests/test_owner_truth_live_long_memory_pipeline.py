@@ -1974,6 +1974,8 @@ class OwnerTruthLiveLongMemoryPipelineRedTests(unittest.TestCase):
                                     sorted(set(memory["sourceTurnIndices"] + prior["sourceTurnIndices"])),
                                 ),
                             }]
+                            if not intra and (len(incoming) > 1 or len(existing) > 1):
+                                decisions[0].update(incomingRef=memory["_ref"], existingRef=prior["_ref"])
                             break
                     results.append({
                         "incomingIndex": incoming_index,

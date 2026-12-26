@@ -214,6 +214,7 @@ class EchoTurn:
 
     def begin(self, query, payload, *, launch_kind=None):
         from app.domain.owner_truth.echo_exclusions import owner_instruction
+        from app.services.owner_truth_live_memory_support import refusal_scope
         # Before delivery receipts, clients sent both IDs but no channel. Keep the
         # same admission and revocation fences without fabricating playback metrics.
         channel = payload.get("deliveryChannel", "legacy")
@@ -260,7 +261,7 @@ class EchoTurn:
                     body["launchKind"] = launch_kind
                 if sequence is not None:
                     body["clientTurnSequence"] = sequence
-                if instruction in ("previous", "correct"):
+                if instruction in ("previous", "correct") or (instruction == "exclude" and refusal_scope(query)):
                     # Legacy sessions may have history predating the turn ledger.
                     if sequence is not None:
                         # None permits legacy position-based lookup. An empty ID matches no turn.

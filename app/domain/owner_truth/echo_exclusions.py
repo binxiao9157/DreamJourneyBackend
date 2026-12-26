@@ -8,6 +8,49 @@ _CORRECT = re.compile(r"^(?:我)?(?:刚才|刚刚|上一句)?(?:我)?说错了[�
 _QUOTE = re.compile(r'“[^”]*”|「[^」]*」|"[^"]*"|‘[^’]*’')
 
 
+def _independent_prefix(masked, directive_start):
+    """Only split a completed event from a separately named, unrelated object."""
+    prefix = masked[:directive_start].rstrip()
+    boundary = max(prefix.rfind("，"), prefix.rfind(","))
+    if boundary < 0:
+        return 0
+    left, target = prefix[:boundary].strip(), prefix[boundary + 1:].strip()
+    clause = re.split(r"[。！？!?；;]", left)[-1].strip()
+    if (re.fullmatch(r"(?:不过|但是|但)?具体数目", target)
+            and re.fullmatch(r"我[^，,、：:\d一二两三四五六七八九十百千万亿]{0,16}(?:办妥|办完|完成)了[^，,、：:\d一二两三四五六七八九十百千万亿]{1,24}", clause)):
+        return boundary
+    if not re.fullmatch(r"我[^，,、：:]{0,36}(?:做|织|画|修好|完成|寄出|拍|买|写|收好|整理)(?:完|好)?了[^，,、：:]{1,32}", clause):
+        return 0
+    named = re.fullmatch(r"[^，,。；;！？!?]{1,16}(?:里|旁|边|上|下|后|前|内|外)的([^，,。；;！？!?]{2,10})", target)
+    if (not named or named[1] in left or re.search(
+            r"金额|价钱|费用|时间|日期|位置|号码|地址|这|那|它|刚才|上句|前句", target)):
+        return 0
+    return boundary
+
+
+_REFUSED_EVENT = re.compile(
+    r"我(?:今天|昨天|刚刚|刚才|刚|昨晚|今早)?"
+    r"(?P<verb>[\u4e00-\u9fff]{1,3}?)(?:[好完]了?|了)"
+    r"(?:一[张封件幅条个本])?(?P<object>[\u4e00-\u9fff]{1,10})[，,]\s*(?:另外|同时)?(?:请)?"
+    r"(?:把(?:前面|刚才)这件事都?忘掉|(?:别|不要)记我(?P=verb)(?P=object)这件事)"
+    r"(?:吧|了)?[。！.!]?"
+)
+
+
+def refused_event_start(text: str) -> int | None:
+    """Only an explicit self-refusal of the same final action, never a previous turn."""
+    tail = text.rstrip("。！.!")
+    start = max((m.end() for m in re.finditer(r"[。！？!?；;\n]", tail)), default=0)
+    event = _REFUSED_EVENT.fullmatch(text[start:].strip())
+    if not event or re.search(
+        r"如果|假如|要是|别|不|没|想|让|说|问|同时|另外|而且|又|或|并|和|再|还|就|一起|可能|以为|听|据|似乎|打算|"
+        r"^(?:们|的|爸|妈|哥|姐|弟|妹|朋友|同事|家|儿子|女儿|与|跟|替|帮|给|让|对|和|将|被|还|去|会|正|差点|才|让)",
+        event["verb"] + event["object"],
+    ):
+        return None
+    return start
+
+
 def owner_instruction(text):
     """Return (action, usable part); quoted speech isn't a command."""
     text = text.strip()
@@ -24,6 +67,8 @@ def owner_instruction(text):
         masked = masked[correction.end():]
     match = _EXCLUDE.search(masked)
     if not match or re.search(r"(?:他|她|老师|妈妈|爸爸)说[：:]?$", masked[:match.start()]):
+        if not correction and (start := refused_event_start(text)) is not None:
+            return "exclude", text[:start].strip()
         return "correct" if correction else None, text
     prefix = text[:match.start()].rstrip("，,、：: ")
     if not prefix or re.match(r"^(刚才|上一句|前一句)", match[0]):
@@ -31,6 +76,8 @@ def owner_instruction(text):
     # Keep independently delimited facts before the excluded sentence.
     end = len(prefix.rstrip("。！？!?；;"))
     boundary = max((m.end() for m in re.finditer(r"[。！？!?；;]", masked[:end])), default=0)
+    if not correction:
+        boundary = max(boundary, _independent_prefix(masked, match.start()))
     return "correct" if correction else "exclude", text[:boundary].strip()
 
 

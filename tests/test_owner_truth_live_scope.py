@@ -204,6 +204,38 @@ class EventFacetScopeTests(unittest.TestCase):
         )
         self._exercise(["我每周都去车站取行李，今天又取回了一只行李箱。"], facets)
 
+    def test_bare_event_does_not_supply_preference_or_pride(self):
+        for source, key, extra in (
+            ("我第一次学会了翻花绳。", "habits", "我一直偏爱翻花绳"),
+            ("我重新装好了书架。", "emotions", "得意"),
+            ("我借来了一顶草帽。", "values", "我一向偏爱草帽"),
+            ("我首次学会了打水漂。", "habits", "我一向偏爱打水漂"),
+            ("我重新拼好了模型。", "emotions", "自豪"),
+            ("我借来了一把纸伞。", "values", "我一直偏爱纸伞"),
+        ):
+            with self.subTest(source=source):
+                facets = _empty_facets(**{key: [_facet_entry(extra, [0])]})
+                self._exercise([source], facets, expected_facets=_empty_facets())
+
+    def test_bare_event_requires_unambiguous_claim_and_scope(self):
+        for source, key, extra in (
+            ("我重新拼好了模型后很自豪。", "emotions", "自豪"),
+            ("我重新装好了书架，心里颇为得意。", "emotions", "得意"),
+            ("我重新装好了我喜欢的模型。", "emotions", "自豪"),
+            ("我借来了一把我一直偏爱的纸伞。", "values", "我一直偏爱纸伞"),
+            ("我第一次学会了偏爱自己。", "habits", "我一直偏爱自己"),
+            ("我第一次学会了翻花绳。", "habits", "我一直偏爱折纸"),
+            ("我借来了一顶草帽。", "values", "我一向偏爱帽子"),
+            ("我重新装好了书架。", "habits", "我经常装书架"),
+            ("我又装好了书架。", "emotions", "得意"),
+        ):
+            with self.subTest(source=source):
+                self._exercise([source], _empty_facets(**{key: [_facet_entry(extra, [0])]}))
+        self._exercise(["我重新装好了书架。", "我很得意。"],
+                       _empty_facets(emotions=[_facet_entry("得意", [0, 1])]))
+        self._exercise(["我重新装好了书架。"],
+                       _empty_facets(emotions=[_facet_entry("得意", [0])], habits=[_facet_entry("收藏", [0])]))
+
     def test_disabled_isolation_preserves_event(self):
         source = "我今天早上在车站取回了一只行李箱。"
         turn = _user(0, source)

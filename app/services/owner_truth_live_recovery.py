@@ -15,7 +15,7 @@ from typing import Any, Mapping, Sequence
 from uuid import UUID, uuid5
 
 from app.domain.owner_truth.echo_exclusions import excluded_turns, filter_turns
-from app.services.owner_truth_live_memory_support import live_owner_edit, live_support_turns
+from app.services.owner_truth_live_memory_support import live_owner_edit, live_support_turns, named_revision
 
 PROTOCOL = "live-recovery-v1"
 _NAMESPACE = UUID("e02ff043-a5f0-4c6e-9de9-c89a6e5ea0aa")
@@ -115,6 +115,18 @@ def _read_turns(cur, session, identities, coordinates):
         for turn in turns:
             turn["contentHash"] = sha256(turn["text"].encode()).hexdigest()
     return turns
+
+
+def late_named_revisions(cur, changed):
+    """Read only owner receipts absent from the worker's frozen revision."""
+    if changed:
+        record = changed["coordinates"]
+        late = {k: v for k, v in record["messages"].items()
+                if v["role"] == "owner" and k not in changed["frozen"]}
+        if late:
+            for turn in _read_turns(cur, record["sessionId"], late, record):
+                if edit := named_revision(turn["text"]):
+                    yield turn["index"], edit
 
 
 def source_turns(cur, metadata, source_id):
@@ -382,8 +394,54 @@ class PostgresLiveRecoveryRepository:
         with self._cursor() as cur:
             record = self._read(cur, session_id, context, authority_epoch)
             updated = transition(record, action=action, generation=generation, now=now, payload=payload)
+            if (action == 'receipt' and record['snapshots'] and updated != record
+                    and payload.get('ownerText') and (edit := named_revision(payload['ownerText']))):
+                self._quarantine_revised_members(cur, updated, payload['sequence'], edit)
             self._persist(cur, updated, now)
             return self._with_publication(cur,session_id,progress(updated))
+
+    @staticmethod
+    def _quarantine_revised_members(cur, record, index, edit):
+        """The append UoW holds the session lock. Only fence old,
+        still-pending children in this capture; no decision or receipt is made."""
+        from app.domain.owner_truth.live_topics import supported_atom_catalog
+
+        cur.execute("""SELECT p.source_id, s.metadata, a.id, a.memory, a.state, c.id AS candidate_id
+            FROM owner_truth.live_recovery_snapshots p
+            JOIN owner_truth.sources s ON s.id=p.source_id
+            JOIN owner_truth.memory_candidates c ON c.source_id=s.id
+            JOIN owner_truth.live_memory_topic_members m ON m.candidate_id=c.id
+            JOIN owner_truth.live_memory_topics t ON t.id=m.topic_id AND t.current_version=m.version
+            JOIN owner_truth.live_memory_atoms a ON a.id=m.atom_id::uuid
+            WHERE p.session_id=%s AND p.state='published' AND s.state='active'
+              AND s.vault_id=%s AND s.owner_subject_id=%s AND s.authority_epoch=%s
+              AND s.metadata->>'snapshotId'=p.id::text AND s.metadata->>'snapshotHash'=p.snapshot_hash
+              AND s.metadata->>'snapshotRevision'=p.revision::text
+              AND (s.metadata->>'productCaptureGeneration')::int=%s
+              AND c.vault_id=s.vault_id AND c.owner_subject_id=s.owner_subject_id
+              AND c.authority_epoch=s.authority_epoch AND c.payload->>'proposalHash'=m.candidate_proposal_hash
+              AND c.decision_status='pending' AND c.quarantine_code IS NULL
+              AND t.state='pending' AND t.vault_id=s.vault_id AND t.owner_subject_id=s.owner_subject_id
+              AND t.authority_epoch=s.authority_epoch FOR UPDATE OF c""",
+            (record['sessionId'],record['vaultId'],record['ownerId'],record['authorityEpoch'],record['generation']))
+        sources = {}
+        for row in cur.fetchall():
+            sources.setdefault(str(row['source_id']), {})[str(row['id'])] = row
+        affected = set()
+        for source_id, rows in sources.items():
+            turns = source_turns(cur, next(iter(rows.values()))['metadata'], source_id)
+            for atom in supported_atom_catalog(atoms=rows.values(), turns=turns):
+                if edit.blocks(index, atom['content'], atom['evidence']):
+                    affected.add(rows[atom['atomId']]['candidate_id'])
+        if affected:
+            # Existing version trigger also invalidates previews issued before
+            # this message. Never mutate the immutable atom, source or binding.
+            cur.execute("""UPDATE owner_truth.memory_candidates
+                SET quarantine_code='unresolvedCorrectionContext', updated_at=NOW()
+                WHERE id=ANY(%s::uuid[]) AND decision_status='pending' AND quarantine_code IS NULL""",
+                (list(affected),))
+            if cur.rowcount != len(affected):
+                raise LiveRecoveryConflict('snapshotSourceMismatch')
 
     @staticmethod
     def _with_publication(cur,session_id,result):

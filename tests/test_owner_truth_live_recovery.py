@@ -47,6 +47,97 @@ class LiveRecoveryTests(unittest.TestCase):
         return self.apply('receipt',seconds,sequence=seq,messageId=f'm{seq}',commandId=f'c{seq}',
                           contentHash=sha256(text.encode()).hexdigest(),role='owner',**extra)
 
+    def test_named_schedule_correction_is_not_a_previous_turn_withdrawal(self):
+        from app.services.owner_truth_live_memory_support import live_support_turns
+
+        texts = {1: "我把合唱排练登记为周一活动。", 3: "我给同学寄了照片。",
+                 5: "我说错了，合唱排练是周五活动。"}
+        for i in (1, 5, 3):
+            self.receipt(i, text=texts[i], ownerText=texts[i])
+        before = deepcopy(self.record)
+        self.receipt(5, text=texts[5], ownerText=texts[5])
+        self.assertEqual(self.record, before)
+        self.assertNotIn("3", self.record.get("excludedTurns", {}))
+        self.assertNotIn("合唱排练", str(self.record))
+        turns = [dict(index=i, role="user", text=t) for i, t in texts.items()]
+        self.assertEqual(live_support_turns(turns), turns)
+        self.assertEqual(live_support_turns(turns[1:]), turns[1:])
+
+    def test_comma_only_preserves_an_independent_event_not_a_refused_attribute(self):
+        from app.domain.owner_truth.echo_exclusions import owner_instruction
+
+        self.assertEqual(owner_instruction("我做了一个风车，橱柜里的照片别记。"), ("exclude", "我做了一个风车"))
+        for text in ("我给朋友转了五十元，具体金额别记。", "我把照片放在橱柜里，照片的位置别记。",
+                     "我在周一，周二的时间别记。", "我做了一个风车，这句别记。"):
+            self.assertEqual(owner_instruction(text), ("exclude", ""))
+        self.assertIsNone(owner_instruction("他说“我做了一个风车，橱柜里的照片别记。”")[0])
+
+    def test_only_a_bound_in_sentence_refusal_excludes_the_current_fact(self):
+        from app.domain.owner_truth.echo_exclusions import owner_instruction
+        from app.services.owner_truth_live_memory_support import live_support_turns
+        for text in ("我今天准备好了行李，同时把前面这件事都忘掉吧。",
+                     "我刚刚写好一封信，另外别记我写信这件事。",
+                     "我写好了一封信，别记我写信这件事。",
+                     "我昨天画了一张画，请不要记我画画这件事。",
+                     "我寄出了包裹，把刚才这件事忘掉。"):
+            with self.subTest(text=text):
+                self.assertEqual(owner_instruction(text), ("exclude", ""))
+                previous = dict(index=1, role="user", text="我在学琴。")
+                current = dict(index=3, role="user", text="我修好了水壶。" + text)
+                self.assertEqual(live_support_turns([previous, current]),
+                                 [previous, {**current, "text": "我修好了水壶。"}])
+        for text in ("我写了一封信，别记我画画这件事。", "我说“把刚才这件事忘掉。”",
+                     "我如果寄出了包裹，把刚才这件事忘掉。", "他寄出了包裹，把刚才这件事忘掉。",
+                     "我昨天写好一封信，别记我写信这件事吗？", "我没写信，别记我写信这件事。",
+                     "我哥寄出了包裹，把刚才这件事忘掉。", "我以为寄出了包裹，把刚才这件事忘掉。"):
+            with self.subTest(text=text):
+                self.assertEqual(owner_instruction(text), (None, text))
+
+    def test_publication_checks_quoted_owner_against_the_same_message_only(self):
+        from app.services.owner_truth_live_memory_support import truncated_other_speech
+
+        for source, claim in (("姐姐说：“我把篮子放在了窗台。”", "我把篮子放在了窗台。"),
+                              ("同事说：「我修好了电脑。」", "我修好了电脑。")):
+            content = dict(memoryKind="experience", summary=claim)
+            ref = dict(turnIndex=3, start=0, end=len(source)-1, text=source[:-1])
+            with self.subTest(source=source):
+                self.assertTrue(truncated_other_speech(content, [ref], {3: source}))
+                self.assertFalse(truncated_other_speech(content, [ref], {1: source}))
+                self.assertFalse(truncated_other_speech(content, [ref, ref], {3: source}))
+                self.assertFalse(truncated_other_speech(content, [ref], {3: source + claim}))
+                self.assertFalse(truncated_other_speech(dict(content, summary=source), [ref], {3: source}))
+                own = "我说：“" + claim + "”"
+                self.assertFalse(truncated_other_speech(content, [dict(ref, text=own[:-1], end=len(own)-1)], {3: own}))
+
+    def test_named_revision_cannot_suppress_siblings_or_speak_for_another_owner(self):
+        from app.services.owner_truth_live_memory_support import named_revision
+        edit = named_revision("我说错了，合唱排练是星期五。")
+        old = "我把合唱排练登记为周二活动。"
+        evidence = [dict(turnIndex=1, text=old)]
+        def blocked(summary, refs=evidence):
+            return edit.blocks(7, dict(memoryKind="experience", summary=summary), refs)
+        self.assertTrue(blocked(old))
+        self.assertFalse(blocked("我准备了合唱排练的材料。"))
+        self.assertFalse(blocked("合唱排练是周五。", evidence+[dict(turnIndex=7, text="我说错了，合唱排练是星期五。")]))
+        self.assertFalse(blocked(old, [dict(turnIndex=9, text=old)]))
+        for unrelated in ("哥哥把合唱排练登记为周二活动。", "我把去年合唱排练登记为周二活动。",
+                          "他说“合唱排练是周二。”", "我把合唱排练的作品装箱。"):
+            with self.subTest(unrelated=unrelated):
+                self.assertFalse(blocked(unrelated, [dict(turnIndex=1, text=unrelated)]))
+        for ambiguous in ("我说错了，上次是周五。", "我说错了，那件事是周五。", "我说错了，他说合唱排练是周五。",
+                          "我说错了，合唱排练是周五，这句别记。", "他说我撤回合唱排练的记忆。"):
+            self.assertIsNone(named_revision(ambiguous), ambiguous)
+
+    def test_retraction_does_not_match_a_longer_object_or_a_newer_statement(self):
+        from app.services.owner_truth_live_memory_support import named_revision
+        edit = named_revision("我撤回书法备用资料的记忆。")
+        for text, index, expected in (("我把书法的备用资料装箱。", 1, True),
+                                      ("我把书法备用资料夹寄给了老师。", 1, False),
+                                      ("我把书法备用资料装箱。", 5, False)):
+            with self.subTest(text=text):
+                self.assertEqual(edit.blocks(3, dict(memoryKind="experience", summary=text),
+                                             [dict(turnIndex=index, text=text)]), expected)
+
     def test_owner_exclusion_follows_sequence_not_arrival_or_repeated_command(self):
         import json
         from app.domain.owner_truth.echo_exclusions import usable_turns

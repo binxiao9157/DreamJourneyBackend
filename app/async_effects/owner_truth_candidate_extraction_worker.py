@@ -74,6 +74,7 @@ from app.services.owner_truth_live_memory_support import (
     LIVE_MEMORY_SUPPORT_VALIDATOR_VERSION,
     build_live_memory_evidence_catalog,
     live_support_turns,
+    prepare_live_event_review,
     validate_live_memory_support,
     validate_live_memory_support_with_coverage,
 )
@@ -2086,6 +2087,7 @@ class ModelAssistedOwnerTruthLiveConversationExtractor:
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]] | None:
         from app.services.owner_truth_live_memory_support import (
             has_explicit_refusal_for_split,
+            indivisible_live_event,
             is_standalone_refusal_turn_for_split,
         )
 
@@ -2124,7 +2126,7 @@ class ModelAssistedOwnerTruthLiveConversationExtractor:
             if match.group(0).strip()
         ]
         if len(clauses) < 2:
-            if has_explicit_refusal_for_split(text):
+            if has_explicit_refusal_for_split(text) or indivisible_live_event(text):
                 return None
             midpoint = len(text) // 2
             if midpoint < 4 or len(text) - midpoint < 4:
@@ -2316,6 +2318,10 @@ class ModelAssistedOwnerTruthLiveConversationExtractor:
             response_hash=organization_hash,
         )
 
+        if depth == 0:
+            chunk_memories = prepare_live_event_review(
+                chunk, chunk_memories, limit=DeepSeekLiveMemoryOrganizationProxy.maximum_memory_count,
+            )
         support_hint = retry_context.repair_hint if retry_context is not None and depth == 0 else None
         prepared_payload, prepared_support = self._freeze_provider_request(
             self._support_reviewer, "build_support_request", turns=chunk,
@@ -3526,15 +3532,7 @@ class ModelAssistedOwnerTruthLiveConversationExtractor:
         if prior_attempts and prepared_relation is not None:
             # Keep unit/input identity and the original durable budget. Only the
             # next paid request gains explicit value-free contract feedback.
-            body = prepared_relation.payload()
-            body["messages"][0]["content"] += (
-                " Previous response failed relation validation. Return every incomingIndex exactly once."
-                " For intraBatch=true, existingIndex MUST be smaller than incomingIndex;"
-                " incomingIndex=0 MUST have empty decisions. Never reference self or future atoms."
-                " If unrelated, return empty decisions; do not invent evidence or remove facts."
-            )
-            prepared_relation = PreparedLiveModelRequest.freeze({"url": prepared_relation.url,
-                "headers": dict(prepared_relation.headers), "json": body})
+            prepared_relation = prepared_relation.for_relation_batch_retry()
             measured_request = prepared_relation.payload()
             if len(prepared_relation.body) > 55_000:
                 raise contract_failure("relationInput", "inputOverCapacity", category="input")

@@ -13,7 +13,7 @@ import re
 from typing import Any, Mapping, Sequence
 
 from app.domain.owner_truth.echo_evidence import declarative_part
-from app.domain.owner_truth.echo_exclusions import excluded_turns, owner_edit, usable_turns
+from app.domain.owner_truth.echo_exclusions import excluded_turns, owner_edit, refused_event_start, usable_turns
 from app.services.owner_truth_live_memory_contract_errors import contract_failure
 
 
@@ -988,6 +988,13 @@ def _fronted_has_confirmed_completion(
             continue
         if any(token in fpart for token in neg_tokens):
             return False
+        # Fronted object, actor, action and time already match the negative
+        # draft. A deadline plus actual boarding can settle an elliptical verb.
+        if (verb_stem == "赶上" and re.search(r"飞机|航班|班机|列车|火车|高铁|动车|班车", fronted_claim.action)
+                and re.fullmatch(r"(?:最后|最终|幸好|还好|总算)(?:我)?在(?:登机口|车门|舱门|检票口)"
+                                 r"(?:关闭|关上)前(?:跑进|挤上|登上|上|进)(?:去|来|车|飞机)?了", fpart)):
+            confirmed = True
+            continue
         fclaim = _claim(_NEG_CLAUSE_LEAD.sub("", fpart), allow_implicit=True)
         if fclaim is None or (fclaim.time and draft.time and fclaim.time != draft.time) or (fclaim.actor is not None and fclaim.actor != draft.actor):
             continue
@@ -1006,6 +1013,40 @@ def _fronted_has_confirmed_completion(
         if fclaim.status == "affirmed":
             confirmed = True
     return confirmed
+
+
+_NAMED_PREFERENCE = re.compile(r"我的([\u4e00-\u9fff]{2,16})偏好(?:仍然|依然|还|仍)?(?:是|为)([^，。！？；\n]+)[。！]?")
+
+
+def _preference_scope_conflict(
+    texts: Sequence[str], primary: str, memory: Mapping[str, Any],
+) -> bool:
+    """Veto a one-character label substitution only for the same explicit preference and object."""
+    target = memory.get("object")
+    claim = _NAMED_PREFERENCE.fullmatch(primary.strip())
+    if target is None and claim:
+        # A nullable object is not a licence to infer one: the same literal
+        # complement must occur in the claim and every cited sentence.
+        target = claim[2]
+    if memory.get("factType") != "preference" or not texts or not isinstance(target, str) or not target:
+        return False
+    scopes = set()
+    for text in texts:
+        bound = _NAMED_PREFERENCE.fullmatch(text.strip())
+        if not bound or bound[2] != target:
+            return False
+        scopes.add(bound[1])
+    if len(scopes) != 1:
+        return False
+    original = scopes.pop()
+    qualifiers = memory.get("qualifiers")
+    scenario = qualifiers.get("scenario") if isinstance(qualifiers, Mapping) else None
+    label = claim[1] if claim and claim[2] == target else None
+    return any(
+        isinstance(value, str) and len(value) == len(original)
+        and sum(a != b for a, b in zip(value, original)) == 1
+        for value in (label, scenario)
+    )
 
 
 def _has_bound_conflict(
@@ -1215,6 +1256,26 @@ def _has_bound_conflict(
     if not contradiction and not strict_ba_only and draft.actor == "other" and draft.status == "affirmed":
         return _agentless_passive_conflict(texts, primary, source_turn_text=source_turn_text, next_user_text=next_user_text)
     return contradiction
+
+
+def truncated_other_speech(content, evidence, owner_texts: Mapping[int, str]) -> bool:
+    """Veto a speaker swap at publication, without adding to the selected proof."""
+    if len(evidence) != 1 or content.get("memoryKind") != "experience":
+        return False
+    ref = evidence[0]
+    text = owner_texts.get(ref["turnIndex"])
+    if (not text or text[-1] not in _QUOTE_CLOSERS or ref["start"] != 0
+            or ref["end"] != len(text) - 1 or ref["text"] != text[:-1]):
+        return False
+    quote = _DIRECT_OTHER_QUOTE.fullmatch(text)
+    claim = content.get("summary")
+    return bool(
+        quote and _QUOTE_PAIR_MAP[quote["open"]] == quote["close"]
+        and isinstance(claim, str) and claim.startswith("我")
+        and quote["quote"].endswith("。")
+        and quote["quote"].removesuffix("。") == claim.removesuffix("。")
+        and _has_bound_conflict([text], claim)
+    )
 
 
 def _reconstruct_quote_boundary_texts(
@@ -1863,9 +1924,124 @@ def _is_money_refusal_only(text: str) -> bool:
     return bool(cleaned and _MONEY_REFUSAL.fullmatch(cleaned))
 
 
+def refusal_scope(text: str) -> tuple[str, str] | None:
+    """Classify an entire directive, not a substring in a quotation or a fact."""
+    tail = text.strip().rstrip("。！!；;").strip()
+    if _is_money_refusal_only(tail) or re.fullmatch(r"(?:不过|但)?具体数目(?:别|不要)记", tail):
+        return "money", ""
+    if _BARE_LOC_REFUSAL_RE.fullmatch(tail):
+        return "location", ""
+    for pattern in _LOC_REFUSAL_RES:
+        if match := pattern.fullmatch(tail):
+            return "location", match.groupdict().get("obj") or match.groupdict().get("obj2") or ""
+    return None
+
+
+def unrestricted_context(text: str, scope: tuple[str, str]) -> str:
+    """Build only the follow-up view. Raw support evidence must remain intact."""
+    kind, obj = scope
+    kept = []
+    for sentence in re.finditer(r"[^。！？!?；;\n]+[。！？!?；;\n]?", text):
+        body = sentence[0].rstrip("。！？!?；;\n").strip()
+        if kind == "money":
+            matches = _has_money_amount(body) or re.search(
+                r"(?:花|付|交|转|支付|转账|汇款|收款|付款|金额|数额|价格)(?:了|是|为|共)?\s*[零〇一二两三四五六七八九十百千万亿\d]", body)
+        else:
+            matches = (not obj or obj in body) and any(
+                _LOC_CLAIM_RE.fullmatch(part.strip()) or _LOC_TOPIC_PRED_RE.fullmatch(part.strip())
+                for part in _COMMA_SPLIT.split(body))
+        if not matches:
+            kept.append(sentence[0])
+    return "".join(kept).strip()
+
+
+_DAY = r"(?:周|星期|礼拜)([一二三四五六日天])"
+_NAMED_SCHEDULE = re.compile(
+    r"(?:我)?(?:刚才|刚刚|刚)?(?:说错了|说岔了|记错了)[，,。 ]+"
+    r"(?P<target>[\u4e00-\u9fffA-Za-z0-9]{2,32}?)(?:的时间)?"
+    r"(?:应该是|改在|改到|改为|是|定在|定为)" + _DAY + r"(?:的?活动)?"
+)
+_NAMED_RETRACTION = re.compile(
+    r"我(?:撤回|收回)(?:关于)?(?P<target>[\u4e00-\u9fffA-Za-z0-9]{2,40}?)(?:这条|的)记忆"
+)
+
+
+@dataclass(frozen=True)
+class NamedRevision:
+    """Negative constraint only. A replacement still needs independent support."""
+    target: str
+    day: str | None
+
+    def contradicts(self, text: str) -> bool:
+        if any(m in text for m in _NON_LITERAL_MARKERS) or _TURN_NO_WITHDRAW.search(text):
+            return False
+        for clause in _CLAUSE_SPLIT.split(text):
+            subject = re.sub(r"^(?:我(?:的|把|将|撤回|收回)?|把|将)", "", clause.strip())
+            if self.day is None:
+                item = subject.removeprefix("关于").replace("的", "")
+                target = self.target.replace("的", "")
+                if item.startswith(target) and re.match(
+                        r"^(?:$|装|收|放|存|寄|交|保管|封|锁|放置|留|在|是|记忆|[:： ])", item[len(target):]):
+                    return True
+            elif subject.startswith(self.target):
+                day = re.match(r"(?:的时间)?(?:登记为|安排在|改到|改为|定在|定为|是|在|[:： ])?了?" + _DAY,
+                               subject[len(self.target):].strip())
+                if day and day[1].replace("天", "日") != self.day:
+                    return True
+        return False
+
+    def blocks(self, index: int, content: dict, evidence) -> bool:
+        primary = content.get(_PRIMARY_FIELDS.get(content.get("memoryKind"), ""), "")
+        if not isinstance(primary, str):
+            return False
+        # A verified replacement may carry both old and new evidence ranges.
+        # Never invalidate it just because it inherited the original atom's ID.
+        if self.day is None and any(e["turnIndex"] == index for e in evidence):
+            return self.contradicts(primary)
+        return self.contradicts(primary) and any(
+            e["turnIndex"] < index and self.contradicts(e["text"]) for e in evidence
+        )
+
+
+def named_revision(text: str) -> NamedRevision | None:
+    body = text.strip().rstrip("。！!").strip()
+    schedule = _NAMED_SCHEDULE.fullmatch(body)
+    match = schedule or _NAMED_RETRACTION.fullmatch(body)
+    if not match:
+        return None
+    target = match["target"]
+    if (target.startswith(("如果", "假如", "上一句", "前一句", "刚才", "这", "那", "上句", "上次", "前面", "它"))
+            or _SENT_NO_WITHDRAW.search(target) or _TURN_NO_WITHDRAW.search(target)):
+        return None
+    return NamedRevision(target, schedule[2].replace("天", "日") if schedule else None)
+
+
+# A self-reminder is not a clear instruction about other messages. Keep the
+# ledger intact, but do not treat the disputed sentence as permission to save it.
+_STORAGE_DOUBT = re.compile(
+    r"(?:^|(?<=[。；;！？!?]))我[\u4e00-\u9fff]{2,32}[，,](?:同时|另外)?把(?:上|前|这)一?句话?"
+    r"[\u4e00-\u9fff]{0,16}提醒自己(?:千万|一定)?(?:不要|别)(?:存|保存)[了吧]?[。！!]?$"
+)
+
+
+def _disputed_sentence(text: str) -> re.Match[str] | None:
+    if any(mark in text for mark in _REPAIR_QUOTE_MARKS):
+        return None
+    match = _STORAGE_DOUBT.search(text)
+    if match and not _SENT_NO_WITHDRAW.search(match[0]) and not _TURN_NO_WITHDRAW.search(match[0]):
+        return match
+    return None
+
+
 def live_owner_edit(text: str):
     """Keep scoped instructions intact only for the validator that enforces them."""
     edit = owner_edit(text)
+    if not edit and (disputed := _disputed_sentence(text)):
+        return {"action": "exclude", "keep": [0, disputed.start()]}
+    if edit and edit["action"] == "correct" and named_revision(text):
+        # A named replacement is not a positional instruction. Keep the full
+        # statement and let the evidence-bound relation pass resolve its target.
+        return None
     if edit and edit["action"] == "exclude":
         parts = _CLAUSE_SPLIT.split(text.strip().rstrip("。！!；;"))
         tail = parts[-1].strip()
@@ -2156,6 +2332,29 @@ _EVENT_COMPARATIVE_VALUE = re.compile(
 )
 
 
+_FIRST_SKILL_OR_LOAN = re.compile(
+    r"我(?:(?:第一次|首次)学会了|借(?:来|到)了一[件个把顶本条张台支套只辆])([\u4e00-\u9fff]{2,8})"
+)
+_REASSEMBLY = re.compile(r"我重新(?:组装|拼装|装|拼|搭)好了([\u4e00-\u9fff]{2,6})")
+
+
+def _bare_event_extra(source: str, facet: str, value: str) -> bool:
+    """An undated action alone does not establish a lasting preference or pride."""
+    if facet == "emotions":
+        action = _REASSEMBLY.fullmatch(source)
+        if not action or value not in {"得意", "自豪", "骄傲"}:
+            return False
+    else:
+        action = _FIRST_SKILL_OR_LOAN.fullmatch(source)
+        if not action or value not in {"我一直偏爱" + action[1], "我一向偏爱" + action[1]}:
+            return False
+    # Only the reassembly verb can contain the repetition marker, not its object.
+    return not any(pattern.search(action[1]) for pattern in (
+        _EVENT_NON_ASSERTION, _EVENT_MIXED_ACTOR, _EVENT_HABIT_SOURCE,
+        _EVENT_SUBJECTIVE_SOURCE, _EVENT_MULTI_TIME,
+    ))
+
+
 def _isolate_unsupported_event_facets(
     *, memory: Mapping[str, Any], supporting: tuple[int, ...], speech_acts: Mapping[int, str],
     user_texts: Mapping[int, str], selected: Sequence[str], catalog: Mapping[str, Mapping[str, Any]], enabled: bool,
@@ -2170,6 +2369,13 @@ def _isolate_unsupported_event_facets(
         or not isinstance(facets, Mapping)
     ):
         return dict(memory)
+    # Old or refined requests may not have gone through top-level preparation.
+    turn_idx = supporting[0]
+    if (speech_acts.get(turn_idx) == "assertion" and memory.get("sourceTurnIndices") == [turn_idx]
+            and selected[0] == user_texts[turn_idx] and _event_shape(memory)
+            and len(memory.get("_sourceEvidenceFragmentIds") or ()) == 1 and _paired_event(selected[0])):
+        memory = _literal_event_fields(memory, selected[0])
+        facets = memory["facets"]
     # Evaluate only one non-objective facet, preserving mixed claims for normal review.
     claims = {
         "habits": _EVENT_HABIT_CLAIM,
@@ -2181,7 +2387,6 @@ def _isolate_unsupported_event_facets(
         return dict(memory)
     facet_key = active[0]
     entries = facets[facet_key]
-    turn_idx = supporting[0]
     id_keys = [key for key in _EVENT_ID_KEYS if key in memory]
     if (
         speech_acts.get(turn_idx) != "assertion"
@@ -2249,10 +2454,10 @@ def _isolate_unsupported_event_facets(
     ):
         return dict(memory)
     head = _EVENT_SELF_WITH_TIME.match(sel_text)
-    if head is None:
+    if head is None and (len(entries) != 1 or summary.strip() != sel_text):
         return dict(memory)
-    rest = sel_text[head.end():]
-    if (
+    rest = sel_text[head.end():] if head else sel_text
+    if head and (
         "了" not in _EVENT_NON_LEXICAL_LE_STRIP.sub("", sel_text)
         or _EVENT_MULTI_TIME.search(rest)
         or _EVENT_NON_ASSERTION.search(sel_text)
@@ -2261,7 +2466,7 @@ def _isolate_unsupported_event_facets(
     ):
         return dict(memory)
     sel_core = sel_text.rstrip("。")
-    if facet_key != "habits" and (
+    if head and facet_key != "habits" and (
         summary.strip() != sel_text
         or rest.count("了") != 1
         or not _EVENT_BOUNDED_TRANSFER.fullmatch(rest.rstrip("。"))
@@ -2277,7 +2482,7 @@ def _isolate_unsupported_event_facets(
             and isinstance(entry.get("value"), str)
             and (value := entry["value"].strip().rstrip("。"))
             and value not in sel_core
-            and claims[facet_key].search(value)
+            and (claims[facet_key].search(value) if head else _bare_event_extra(sel_core, facet_key, value))
         )
     ]
     return {**memory, "facets": {**facets, facet_key: kept}} if len(kept) != len(entries) else dict(memory)
@@ -2334,6 +2539,446 @@ def _explicit_oral_self_correction_conflict(
     if old_v == new_v or _ORAL_OLD_V_BLOCK_RE.search(old_v) or _ORAL_NEW_V_BLOCK_RE.search(new_v):
         return False
     return primary.strip().removesuffix("。") == match.group("clause")
+
+
+_ROOM_BOOKING = re.compile(r"我把(?P<event>[^，,。；;]{1,20}?)(?:定|订|安排)在了?(?P<floor>[一二三四五六七八九十百\d]+楼)")
+_ROOM_REPAIR = re.compile(
+    r"(?:我)?(?:刚才|刚刚|刚)?(?:说岔了|说错了|记错了)[，,]我(?:其实)?改(?:到|在)了?"
+    r"(?P<new>[一二三四五六七八九十百\d]+楼)[^，,。；;]{0,16}[，,]"
+    r"(?P<old>[一二三四五六七八九十百\d]+楼)(?:没|没有)订[。！!]?"
+)
+
+
+_INLINE_REVISION = re.compile(
+    r"(?:同时)?把(?:前面|刚才|上面)(?:提到)?的(数量|时间|日期)(?:更正|改)(?:成|为)([\u4e00-\u9fff\d]{1,6})"
+)
+_COUNT = re.compile(r"([一二两三四五六七八九1-9])([双对只张封件个本条台份幅盒])")
+_RELATIVE_DAY = re.compile(r"前天|昨天|今天|明天|后天")
+
+
+def _obsolete_or_cut_prefix(source: str, primary: str) -> bool:
+    """Check literal prefixes only. Never infer a replacement from the suffix."""
+    parts = re.split(r"[，,]", source.strip().removesuffix("。"), maxsplit=1)
+    if len(parts) != 2 or parts[0] != primary.strip().removesuffix("。"):
+        return False
+    left, tail = parts
+    if (left.startswith(("我如果", "我假如", "我要是")) and "就" not in left
+            and re.fullmatch(r"[^，,。；;！？!?]*就[^，,。；;！？!?]+", tail)):
+        return True
+    for opening, closing in _QUOTE_PAIR_MAP.items():
+        if (opening != closing and left.count(opening) == 1 and closing not in left
+                and tail.endswith(closing) and tail.count(closing) == 1):
+            return True
+    revision = _INLINE_REVISION.fullmatch(tail)
+    if not revision or not left.startswith("我") or _EVENT_NON_ASSERTION.search(left) or _EVENT_MIXED_ACTOR.search(left):
+        return False
+    kind, new = revision.groups()
+    if kind == "数量":
+        old = _COUNT.findall(left)
+        if len(old) != 1 or not _COUNT.fullmatch(new) or old[0][1] != new[1]:
+            return False
+        digits = str.maketrans("一二两三四五六七八九", "1223456789")
+        return old[0][0].translate(digits) != new[0].translate(digits)
+    days = _RELATIVE_DAY.findall(left)
+    return len(days) == 1 and bool(_RELATIVE_DAY.fullmatch(new)) and days[0] != new
+
+
+# Only select text within one provider-cited sentence. These are proposals
+# for the existing support request, never changes to a supported atom.
+_UNSAFE_EXPANSION = re.compile(
+    r"如果|要是|假如|也许|能否|是否|千万|别|勿|不要|不许|不用|不存|不记|不留|不保存|"
+    r"删除|撤|收回|忘掉|更正|改为|改成|改口|说错|不对|其实|台词|转述|要求|请你|提醒|[吗呢]$"
+)
+_EVENT_PAIR = re.compile(r"([\u4e00-\u9fff]{3,36})[，,]([\u4e00-\u9fff]{3,38})。?")
+_HELPING = re.compile(rf"我替({_KINSHIP})[提拿背扶拎举撑托捧扛]着([^他她我你和与跟的]{{1,8}})")
+_NEUTRAL_QUALIFIERS = {
+    "polarity": "unknown", "currentApplicability": "unknown", "superlativeAsserted": False,
+    "strengthExpression": None, "place": None, "scenario": None,
+    "validTime": {"start": None, "end": None, "expression": None, "precision": "unknown"},
+}
+
+
+def _event_shape(memory: Mapping[str, Any]) -> bool:
+    return (
+        memory.get("memoryKind") == "experience" and memory.get("factType") == "event"
+        and memory.get("predicate") == "occurred" and memory.get("dimensions") == ["lifeEvents"]
+        and memory.get("object") is None and isinstance(memory.get("summary"), str)
+        and not memory.keys() - {"memoryKind", "factType", "predicate", "dimensions", "object",
+                                 "summary", "qualifiers", "facets", "sourceTurnIndices", "_sourceEvidenceFragmentIds"}
+    )
+
+
+def _plain_event(memory: Mapping[str, Any]) -> bool:
+    facets = memory.get("facets")
+    return (_event_shape(memory) and isinstance(facets, Mapping)
+            and memory.get("qualifiers", {}) in ({}, _NEUTRAL_QUALIFIERS)
+            and not any(value for key, value in facets.items() if key != "confidence"))
+
+
+def _coupled_event(first: str, tail: str) -> bool:
+    """Literal first clause loses the outcome, referent, scope or a qualification."""
+    if not first.startswith("我") or re.search(r"忘记|保密|隐私|不必|拒绝|不需要", tail):
+        return False
+    if tail.startswith(("后来", "最后", "最终")):
+        return bool(re.search(r"本想|打算|没去|未能", first) and re.search(r"没|未|却|还是|赶上|终于", tail))
+    if tail.startswith(("只是", "不过")):
+        return bool(re.search(r"好|完|了", first) and re.search(r"还|仍|没|不|未", tail))
+    addition = re.fullmatch(r"(?:同时|另外)把(.+)", tail)
+    if not addition:
+        return False
+    second = addition[1]
+    if (second.startswith(("它", "这件事", "那件事"))
+            or re.search(r"听(?:到|见)[他她]说", first)
+            or re.search(r"也一[起并]|只是怕|(?:没|未).+的另一|第[一二三四五六七八九十]+.+错", second)):
+        return True
+    # A repeated object, not a shared verb or just a shared character.
+    obj = re.search(r"(?:完|好|了)([\u4e00-\u9fff]{2,10})$", first)
+    return bool(obj and second.startswith(obj[1]))
+
+
+def _beneficiary_event(first: str, tail: str) -> str | None:
+    helping = _HELPING.fullmatch(first)
+    if not helping or not re.fullmatch(r"[他她](?:把|差点|险些)[^他她我你]{3,28}", tail):
+        return None
+    person, obj = helping.groups()
+    if (_MEANING_TARGET_RE.search(obj + tail) or _EVENT_NON_ASSERTION.search(first)
+            or re.search(r"说|问|让|告诉|转告|以为|猜|好像|也许|可能|听说", tail)):
+        return None
+    gender = "她" if person.endswith(("姐", "妹", "姨", "姑", "妈", "母", "女儿")) else (
+        "他" if person.endswith(("哥", "弟", "爸", "父", "儿子", "舅", "叔", "伯")) else None
+    )
+    if tail[0] == gender:
+        return person + tail[1:]
+    return None
+
+
+def _paired_event(source: str) -> tuple[str, str] | None:
+    pair = _EVENT_PAIR.fullmatch(source)
+    if not pair or _UNSAFE_EXPANSION.search(source.rstrip("。")) or not declarative_part(source):
+        return None
+    return pair[1], pair[2]
+
+
+def indivisible_live_event(source: str) -> bool:
+    """Do not refine a rejected coupled event by cutting it at an arbitrary midpoint."""
+    pair = _paired_event(source)
+    return bool(pair and (_coupled_event(*pair) or _beneficiary_event(*pair))) or bool(_disputed_sentence(source))
+
+
+def _missing_event(source: str, drafts: list[str]) -> tuple[int, str] | None:
+    """Return a replacement slot (or the next slot) and the statement to review."""
+    pair = _paired_event(source)
+    if not pair:
+        return None
+    first, tail = pair
+    if drafts == [first] and _coupled_event(first, tail):
+        return 0, source
+    if first in drafts:
+        slot = 1 - drafts.index(first) if len(drafts) == 2 else 1
+        other = _beneficiary_event(first, tail)
+        if slot == len(drafts):
+            return (slot, other + "。") if other else None
+        if _has_bound_conflict([source], drafts[slot], source_turn_text=source):
+            if other:
+                return slot, other + "。"
+            wrong = _claim(drafts[slot], allow_implicit=False)
+            if (first.startswith("我把") and not _ACTOR_START.match(tail) and wrong
+                    and _state_with_invented_actor(tail, wrong)):
+                return slot, tail + "。"
+    actor = _ACTOR_START.match(first)
+    if (len(drafts) == 2 and actor and _KINSHIP_RE.fullmatch(actor[0])
+            and first[actor.end():].startswith("把") and tail.startswith("我只")
+            and tail.endswith(("他", "她")) and tail[:-1] + actor[0] in drafts):
+        slot = 1 - drafts.index(tail[:-1] + actor[0])
+        if _has_bound_conflict([source], drafts[slot], source_turn_text=source):
+            return slot, first + "。"
+    return None
+
+
+_REPORTED_HEAD = re.compile(r"听[到见][他她]说(?:自己)?")
+_GROUP_OBJECT = re.compile(
+    r"(?:给|为|替|帮|加入|参加)([^，,。]{0,12}?(?:乐团|乐队|合唱团|剧团|舞团|球队|社团))"
+    r"(?=录|演|拍|唱|写|排|[，,。]|$)"
+)
+
+
+def _reported_action(pair: tuple[str, str], primary: str) -> bool:
+    """A subjectless continuation is not necessarily part of the reported speech."""
+    first, tail = pair
+    report = _REPORTED_HEAD.search(first)
+    action = re.fullmatch(r"(?:同时|另外)(把.+)", tail)
+    if not report or not action or not first.startswith("我"):
+        return False
+    value = primary.strip().removesuffix("。")
+    if not value.endswith(action[1]):
+        return False
+    prefix = value[:-len(action[1])]
+    return prefix in ("我", "他", "她", first[:report.end()], first[:report.end()].removesuffix("自己")) or (
+        prefix.startswith(first) and bool(re.fullmatch(r"[，,](?:同时|另外)?[我他她]", prefix[len(first):]))
+    )
+
+
+def _literal_event_fields(memory: Mapping[str, Any], source: str) -> dict[str, Any]:
+    """Remove only contradicted annotations, never their source words or other roles."""
+    facets = memory.get("facets")
+    qualifiers = memory.get("qualifiers", {})
+    if not isinstance(facets, Mapping) or not isinstance(qualifiers, Mapping):
+        return dict(memory)
+    groups = {match[1] for match in _GROUP_OBJECT.finditer(source)}
+
+    # Do not fuse the destination of one action with an unqualified entrance of another.
+    def inferred_door(value):
+        return (isinstance(value, str) and len(value) > 2 and value.endswith("门口") and value not in source
+                and value[:-2] in re.split("[，,]", source, maxsplit=1)[0]
+                and bool(re.search(r"[，,]我(?:只)?在门口", source)))
+
+    changes = {}
+    for key in ("people", "places"):
+        items = facets.get(key)
+        if not isinstance(items, list):
+            continue
+        kept = []
+        for entry in items:
+            if isinstance(entry, Mapping) and entry.get("sourceTurnIndices") == memory["sourceTurnIndices"]:
+                value = entry.get("value")
+                if isinstance(value, str) and (value in groups if key == "people" else inferred_door(value)):
+                    continue
+            kept.append(entry)
+        if len(kept) != len(items):
+            changes[key] = kept
+    result = dict(memory)
+    if changes:
+        result["facets"] = {**facets, **changes}
+    if inferred_door(qualifiers.get("place")):
+        result["qualifiers"] = dict(qualifiers, place=None)
+    return result
+
+
+def _compatible_event_fields(memory: Mapping[str, Any], first: str) -> bool:
+    """Scoped to verbatim extension, not actor substitution or cloning a new event."""
+    facets = memory.get("facets")
+    qualifiers = memory.get("qualifiers", {})
+    if not isinstance(facets, Mapping) or not isinstance(qualifiers, Mapping):
+        return False
+    time = qualifiers.get("validTime", {})
+    if not isinstance(time, Mapping) or qualifiers.keys() - _NEUTRAL_QUALIFIERS.keys():
+        return False
+    if (qualifiers.get("polarity") not in (None, "positive", "unknown")
+            or qualifiers.get("currentApplicability") not in (None, "historical", "unknown")
+            or any(qualifiers.get(k) for k in ("scenario", "strengthExpression", "superlativeAsserted"))
+            or time.keys() - _NEUTRAL_QUALIFIERS["validTime"].keys()
+            or time.get("start") or time.get("end") or time.get("precision") not in (None, "unknown")):
+        return False
+    for value in (qualifiers.get("place"), time.get("expression")):
+        if value is not None and (not isinstance(value, str) or not value or value not in first):
+            return False
+    for key, entries in facets.items():
+        if key == "confidence" or entries == []:
+            continue
+        if key not in _EVENT_OBJECTIVE_FACETS or not isinstance(entries, list):
+            return False
+        for item in entries:
+            if (not isinstance(item, Mapping) or item.get("sourceTurnIndices") != memory["sourceTurnIndices"]
+                    or item.get("evidenceMode") != "ownerStated" or not isinstance(item.get("value"), str)
+                    or not item["value"] or item["value"] not in first):
+                return False
+    return True
+
+
+def _reported_or_scoped_event(
+    source: str, group: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    pair = _paired_event(source)
+    if not pair:
+        return group
+    first, tail = pair
+    cleaned = [_literal_event_fields(m, source) for m in group]
+    if (not _coupled_event(first, tail) or _EVENT_HABIT_SOURCE.search(source)
+            or re.search(_TIME_EXPR, tail) or not all(_compatible_event_fields(m, first) for m in cleaned)):
+        return cleaned
+    texts = [m["summary"].strip().removesuffix("。") for m in cleaned]
+    proposed = dict(cleaned[0], summary=source)
+    if len(cleaned) == 1:
+        return [proposed] if texts[0] == first or _reported_action(pair, texts[0]) else cleaned
+
+    # Reunite only the same citation and annotations. Never upgrade confidence.
+    if (first not in texts or not _reported_action(pair, texts[1 - texts.index(first)])
+            or cleaned[0].get("qualifiers") != cleaned[1].get("qualifiers")):
+        return cleaned
+    left, right = (dict(m["facets"]) for m in cleaned)
+    a, b = left.pop("confidence", None), right.pop("confidence", None)
+    if left != right:
+        return cleaned
+    if a != b:
+        if not all(type(score) in (int, float) and 0 <= score <= 1 for score in (a, b)):
+            return cleaned
+        proposed["facets"] = dict(left, confidence=min(a, b))
+    return [proposed]
+
+
+def prepare_live_event_review(
+    turns: list[dict[str, Any]], memories: list[dict[str, Any]], *, limit: int,
+) -> list[dict[str, Any]]:
+    """Keep original order, references and provider receipt; never borrow a peer's evidence."""
+    if not memories or len(memories) > limit:
+        return memories
+    users = [turn for turn in turns if turn.get("role") == "user"]
+    if not users or any(
+        "_sourceStart" in t or owner_edit(t["text"])
+        or re.search(r"说错|更正|改口|收回|撤回|别记|别存|不要记|不要存|忘掉", t["text"])
+        for t in users
+    ):
+        return memories
+    if any(not isinstance(m.get("sourceTurnIndices"), list) for m in memories):
+        return memories
+    catalog = build_live_memory_evidence_catalog([{**t, "text": t["text"].strip()} for t in turns])
+    result = list(memories)
+    merged = set()
+    for evidence in catalog:
+        source, index = evidence["text"], evidence["turnIndex"]
+        owners = [i for i, m in enumerate(memories) if index in m["sourceTurnIndices"]]
+        if not 1 <= len(owners) <= 2 or any(
+            memories[i].get("sourceTurnIndices") != [index] or not _event_shape(memories[i])
+            for i in owners
+        ):
+            continue
+        group = [i for i in owners if memories[i].get("_sourceEvidenceFragmentIds") == [evidence["evidenceId"]]]
+        if not group:
+            continue
+        full = turns[evidence["turnOrdinal"]]["text"].strip()
+        if full == source and group == owners:
+            original = [memories[i] for i in group]
+            scoped = _reported_or_scoped_event(source, original)
+            if scoped != original:
+                if any(i not in group and str(m.get("summary", "")).strip().removesuffix("。") == source.removesuffix("。")
+                       for i, m in enumerate(result)):
+                    continue
+                for i, item in zip(group, scoped):
+                    result[i] = item
+                merged.update(group[len(scoped):])
+                continue
+        if not all(_plain_event(memories[i]) for i in owners):
+            continue
+        drafts = [memories[i]["summary"].strip().removesuffix("。") for i in group]
+        if full == source:
+            if len(group) != len(owners):
+                continue
+            repair = _missing_event(source, drafts)
+        elif (len(group) == 1 and len(owners) == 2 and len(source) <= 72
+              and source.endswith("。") and full.endswith(source) and full.count("。") == 2
+              and _INVERTED_ACTOR.fullmatch(source.rstrip("。"))
+              and not _EVENT_NON_ASSERTION.search(full)
+              and not _UNSAFE_EXPANSION.search(full) and not any(mark in full for mark in _REPAIR_QUOTE_MARKS)
+              and _has_bound_conflict([source], drafts[0], source_turn_text=full)):
+            # A separate, explicitly cited sentence names its own actor.
+            repair = 0, source
+        else:
+            continue
+        if not repair:
+            continue
+        slot, statement = repair
+        if any(str(m.get("summary", "")).strip().removesuffix("。") == statement.removesuffix("。") for m in result):
+            continue
+        if slot < len(group):
+            pos = group[slot]
+            result[pos] = dict(memories[pos], summary=statement)
+        elif len(result) < limit:
+            result.append(dict(memories[group[0]], summary=statement))
+    return [m for i, m in enumerate(result) if i not in merged]
+
+
+def needs_event_scope_review(statement: str, evidence: Sequence[str]) -> bool:
+    """A coupled sentence needs the same check whether quoted, paraphrased or split."""
+    if len(evidence) != 1 or not (pair := _paired_event(evidence[0])):
+        return False
+    first, tail = pair
+    value = statement.removesuffix("。")
+    return (_coupled_event(first, tail)
+            or value == _beneficiary_event(first, tail)
+            or (value == tail and first.startswith("我把") and not _ACTOR_START.match(tail)
+                and _STATE.fullmatch(tail) is not None))
+
+
+def _explicit_detail_conflict(source: str, primary: str, correction: str | None) -> bool:
+    """Only a bound, unambiguous assertion can contradict an otherwise supported draft."""
+    if refused_event_start(source) == 0 or _obsolete_or_cut_prefix(source, primary):
+        return True
+    if any(m in source or m in primary for m in _NON_LITERAL_MARKERS) or _TURN_NO_WITHDRAW.search(source):
+        return False
+    # Conventional short name; an owner-defined name or a second institution
+    # in the same evidence is not a unique alias binding.
+    if (re.search(r"(?:^|去|到|在|从|往|进)国图(?!书)", primary)
+            and "国图" not in source and "国家图书馆" not in source and source.count("图书馆") == 1
+            and re.search(r"(?:首都|市|区|省|县|大学|学院|学校|社区)图书馆", source)):
+        return True
+    if correction and (repair := _ROOM_REPAIR.fullmatch(correction)):
+        old, draft = _ROOM_BOOKING.search(source), _ROOM_BOOKING.search(primary)
+        if (old and draft and old.groups() == draft.groups() and old["floor"] == repair["old"]
+                and repair["old"] != repair["new"] and not re.search(r"曾经|原本|本来|原先|打算", primary)):
+            return True
+    return False
+
+
+_FEELINGS = (
+    re.compile(r"舍不得|不舍|难舍|留恋"),
+    re.compile(r"高兴|开心|欣喜|喜悦|欢喜|快乐"),
+    re.compile(r"伤心|难过|悲伤|难受"),
+    re.compile(r"激动|兴奋|振奋"),
+    re.compile(r"担心|担忧|忧虑|顾虑|不放心"),
+)
+_PARALLEL_ACTIONS = re.compile(
+    r"我(?P<first>修好|修完|修复|修理|做好|完成)了(?P<object>[^，,。；;]{2,18})[，,]"
+    r"(?:也|还|又)(?:给|替)(?P<who>[^，,。；;]{1,8}?)寄(?:去|出|送|走)?了(?P<item>[^，,。；;]{1,22})(?:[。；;]|$)"
+)
+
+
+_FEELING_NEGATION = re.compile(r"没|并不|不是|不再|不太|不(?:怎么|那么|觉得|感到)?$")
+_FEELING_INTRO = re.compile(rf"^(?:(?:但是|但|同时|又|还|也)\s*)*(?:{_TIME_EXPR})?")
+
+
+def _has_owner_feeling(drafts, feeling, original):
+    beneficiary = re.search(r"(?:为|替)(老板|店主|" + _KINSHIP + r")", original)
+    negated = bool(_FEELING_NEGATION.search(original[:feeling.search(original).start()]))
+    for draft in drafts:
+        for clause in _CLAUSE_SPLIT.split(draft):
+            match = feeling.search(clause)
+            if not match:
+                continue
+            prefix = clause[:match.start()]
+            actor = _ACTOR_START.match(_FEELING_INTRO.sub("", prefix.strip()))
+            if (actor and actor[0] != "我") or bool(_FEELING_NEGATION.search(prefix)) != negated:
+                continue
+            if beneficiary and not re.search(r"(?:为|替)" + re.escape(beneficiary[1]), prefix):
+                continue
+            return True
+    return False
+
+
+def _check_parallel_details(source: str, drafts: list[str]) -> None:
+    """Check the surviving claims, not mere citation of a shared turn."""
+    if (not drafts or any(m in source for m in _NON_LITERAL_MARKERS)
+            or _TURN_NO_WITHDRAW.search(source) or owner_edit(source)):
+        return
+    if pair := re.search(rf"我(?:{_TIME_EXPR})?既([^，,。；;]{{1,32}})[，,](?:同时)?又([^，,。；;]{{1,40}})", source):
+        sides = [[p for p in _FEELINGS if p.search(part)] for part in pair.groups()]
+        if (all(len(side) == 1 for side in sides) and sides[0] != sides[1]
+                and not re.search(r"没|并不|不是|不再|不太", pair[0])
+                and not any((actor := _ACTOR_START.match(_FEELING_INTRO.sub("", side))) and actor[0] != "我"
+                            for side in pair.groups())):
+            for (feeling,), original in zip(sides, pair.groups()):
+                if not _has_owner_feeling(drafts, feeling, original):
+                    raise _invalid("factWithoutFinalDraft")
+    if pair := _PARALLEL_ACTIONS.search(source):
+        action = r"修" if pair["first"].startswith("修") else r"做|完成"
+        first = pair["object"].split("的")[-1]
+        def normalized(value: str) -> str:
+            return value.replace("爸妈", "父母").translate(str.maketrans("一二两三四五六七八九", "1223456789"))
+        recipient = normalized(pair["who"])
+        item = normalized(pair["item"])
+        if not (any(first in d and re.search(action, d) for d in drafts)
+                and any(recipient in d and item in d and re.search(r"寄|邮递", d)
+                        for d in map(normalized, drafts))):
+            raise _invalid("factWithoutFinalDraft")
 
 
 def validate_live_memory_support_with_coverage(
@@ -2535,6 +3180,8 @@ def validate_live_memory_support_with_coverage(
     # applies a locally provable contradiction, with existing coverage gates.
     effective_reviews = dict(memory_reviews)
     next_user_text = dict(zip(user_texts, tuple(user_texts.values())[1:]))
+    next_correction = {i: user_texts[j] for i, j in zip(user_texts, tuple(user_texts)[1:])
+                       if speech_acts[j] == "correction"}
     for index, (verdict, supporting) in memory_reviews.items():
         memory = memories[index]
         # A question-only citation cannot borrow a different fact in the
@@ -2544,6 +3191,9 @@ def validate_live_memory_support_with_coverage(
                 and any(declarative_part(user_texts[i]) for i in supporting)):
             effective_reviews[index] = ("unsupported", ())
             continue
+        if verdict == "supported" and any(_disputed_sentence(text) for text in selected_texts[index]):
+            effective_reviews[index] = ("unsupported", ())
+            continue
         primary = memory.get(_PRIMARY_FIELDS.get(memory.get("memoryKind"), ""))
         single_unprojected_source = (
             len(supporting) == 1
@@ -2551,7 +3201,12 @@ def validate_live_memory_support_with_coverage(
             and source_index_by_projected_index is None
         )
         if verdict == "supported" and isinstance(primary, str) and (
-            _has_bound_conflict(
+            (len(supporting) == 1 and len(selected_texts[index]) == 1
+             and (pair := _paired_event(selected_texts[index][0])) and _reported_action(pair, primary))
+            or (len(supporting) == 1 and len(memory["sourceTurnIndices"]) == 1
+             and _explicit_detail_conflict(user_texts[supporting[0]], primary, next_correction.get(supporting[0])))
+            or _preference_scope_conflict(selected_texts[index], primary, memory)
+            or _has_bound_conflict(
                 selected_texts[index], primary,
                 next_user_text=next_user_text.get(supporting[0]) if single_unprojected_source else None,
                 source_turn_text=user_texts.get(supporting[0]) if single_unprojected_source else None,
@@ -2644,6 +3299,7 @@ def validate_live_memory_support_with_coverage(
         if fact_bearing_indices - controls - remaining - superseded_indices:
             raise _invalid("factWithoutFinalDraft")
     supported = []
+    final_claims: dict[int, list[str]] = {}
     for index, memory in enumerate(memories):
         verdict, supporting = effective_reviews[index]
         if verdict != "supported" or index in dropped:
@@ -2662,6 +3318,13 @@ def validate_live_memory_support_with_coverage(
             catalog=catalog,
             enabled=not atom_scoped and source_index_by_projected_index is None,
         ))
+        claim = supported[-1].get(_PRIMARY_FIELDS.get(memory.get("memoryKind"), ""))
+        if isinstance(claim, str):
+            for i in supporting:
+                final_claims.setdefault(i, []).append(claim)
+    if not atom_scoped:
+        for i, claims in final_claims.items():
+            _check_parallel_details(user_texts[i], claims)
     assessments = [
         {**item, "speechAct": "conversationControl"} if item["turnIndex"] in controls else dict(item)
         for item in raw_turn_reviews

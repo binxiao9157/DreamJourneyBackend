@@ -57,6 +57,46 @@ class EchoTurnTests(unittest.TestCase):
         self.assertEqual(self.post("b", query="聊聊学校").status_code, 200)
         self.assertEqual(self.model.call_args.kwargs["recent_turns"], [])
 
+    def test_scoped_exclusions_survive_delivery_without_losing_other_events(self):
+        samples = (
+            (["我爱读书。我收拾好了行李，同时把前面这件事都忘掉吧。"], "行李", "读书"),
+            (["我爱跑步。我刚刚写好一封信，另外别记我写信这件事。"], "写信", "跑步"),
+            (["我喜欢爬山。我付了200元。金额别记。"], "200", "爬山"),
+            (["我喜欢爬山。门卡放在前台。门卡的位置别记。"], "前台", "爬山"),
+            (["我交了二百元水费。我给母亲转了五百元，金额别记。"], "五百", "二百"),
+            (["我修好了台灯，门边的纸条别记。"], "纸条", "台灯"),
+            (["我爱骑车。我付了六十元。", "金额别记。"], "六十", "骑车"),
+            (["我爱骑车。钥匙放在茶几。", "钥匙的位置别记。"], "茶几", "骑车"),
+            (["我爱骑车。我付了260。金额别记。"], "260", "骑车"),
+            (["我把门卡放在前台。我喜欢收集门卡。门卡的位置别记。"], "前台", "收集门卡"),
+            (["我办妥了续借手续，不过具体数目不要记。"], "数目", "续借手续"),
+            (["我把手套放在桌上。我把钥匙放在抽屉。", "钥匙的位置别记。"], "抽屉", "手套"),
+            (["我爱阅读。" + "当天很忙。" * 105 + "我付了890元。金额别记。"], "890", "阅读"),
+        )
+        for channel in ("text", "live"):
+            for case, (queries, hidden, kept) in enumerate(samples):
+                with self.subTest(channel=channel, case=case):
+                    self.scope["productSessionId"] = f"{channel}-{case}"
+                    for n, query in enumerate([*queries, "我们接着聊吧。", "然后呢？"], 1):
+                        order = dict(clientTurnSequence=n)
+                        if n > 1:
+                            order["previousTurnId"] = str(n - 1)
+                        self.model.reset_mock()
+                        answer = self.ask(str(n), query, channel, **order).json()["answer"]
+                        if channel == "text":
+                            self.assertEqual(self.deliver(str(n), answer).status_code, 200)
+                        else:
+                            for state in ("started", "completed"):
+                                response = self.deliver(str(n), answer, channel=channel, playbackAttemptId=str(n),
+                                                        state=state, playedSegments=[0] if state == "completed" else [])
+                                self.assertEqual(response.status_code, 200)
+                        if n > len(queries):
+                            self.model.assert_called_once()
+                            recent = str(self.model.call_args.kwargs["recent_turns"])
+                            self.assertNotIn(hidden, recent)
+                            self.assertNotIn("别记", recent)
+                            self.assertIn(kept, recent)
+
     def test_combined_correction_and_withdrawal_never_enters_next_prompt(self):
         for channel in ("text", "live"):
             self.scope["productSessionId"] = channel

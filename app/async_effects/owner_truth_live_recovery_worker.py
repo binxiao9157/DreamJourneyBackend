@@ -11,6 +11,7 @@ from app.domain.owner_truth.live_topics import supported_atom_catalog,digest,Liv
 from app.services.owner_truth_live_theme_provider import DeepSeekLiveThemeProvider
 from app.services.owner_truth_live_long_memory import LiveLongMemoryUnitPlan,LiveLongMemoryBudgetExhausted
 from app.services.owner_truth_live_memory_contract_errors import contract_failure,LiveMemoryContractFailure
+from app.services.owner_truth_live_memory_support import named_revision, truncated_other_speech
 
 class RecoveryThemePageFailed(ValueError):
     """A durably exhausted model unit; no authority or code error is downgraded."""
@@ -531,6 +532,8 @@ class RecoveryThemeAssembler:
                 atoms=[a for a in cur.fetchall() if set(a['memory'].get('sourceTurnIndices',[]))<=expected
                     and not set(a['memory'].get('sourceTurnIndices',[])) & failed]
         if not atoms and failed:raise contract_failure('pipelineInput','noReliableExtractedFacts',category='domain')
+        revisions = [(t['index'], edit) for t in metadata['conversationTurns']
+                     if t['role'] == 'user' and (edit := named_revision(t['text']))]
         relation_failure=[];resolution=dict(lineage={},retractedAtomIds=[])
         try:
             atoms,resolution=self.resolve_snapshot_atoms(lease=lease,intent=intent,source=source,run_id=run_id,atoms=atoms)
@@ -541,6 +544,18 @@ class RecoveryThemeAssembler:
             relation_failure=[dict(reason='relationResolutionFailed',failureCode=error.code,
                 atomIds=[str(a['id']) for a in atoms])]
         catalog=supported_atom_catalog(atoms=atoms,turns=metadata['conversationTurns'])
+        # Resolve the full lineage first. A failed extraction can still supply
+        # negative evidence, never a positive fact or a replacement proposal.
+        withheld = {a['atomId'] for a in catalog if any(
+            edit.blocks(index, a['content'], a['evidence']) for index, edit in revisions)}
+        owner_texts = {t['index']: t['text'] for t in metadata['conversationTurns'] if t['role'] == 'user'}
+        quote_conflicts = {a['atomId'] for a in catalog
+                           if truncated_other_speech(a['content'], a['evidence'], owner_texts)}
+        if withheld or quote_conflicts:
+            withheld |= quote_conflicts
+            catalog = [a for a in catalog if a['atomId'] not in withheld]
+            if not catalog:
+                raise contract_failure('themeValidate','noReliableThemes',category='domain')
         # Old drafts remain hints. New receipts permit whole-theme reuse only
         # after exact scope, content and source-evidence binding validation.
         scope=reuse_scope(run_id=run_id,vault_id=intent.target.vault_id,
@@ -568,6 +583,12 @@ class RecoveryThemeAssembler:
             if atom['atomId'] in hints:atom['privateDraftGroups']=hints[atom['atomId']]
         themes,omitted,blocked=self.organize_pages(lease=lease,run_id=run_id,
             revision=metadata['snapshotRevision'],source_id=source.source_id,catalog=catalog)
+        if withheld:
+            omitted = tuple(sorted(set(omitted) | withheld))
+            for ids, reason in ((withheld - quote_conflicts, 'unresolvedCorrectionContext'),
+                                (quote_conflicts, 'quotedSpeakerConflict')):
+                if ids:
+                    blocked = (*blocked, dict(key=digest(sorted(ids)), atomIds=sorted(ids), reason=reason))
         # Relationship review quality is not a count of unpublished facts.
         # It still requires the same independent full-context safety gate.
         if (failed or omitted or blocked or relation_failure or self.private_theme_fallbacks) and themes:
@@ -583,6 +604,27 @@ class RecoveryThemeAssembler:
             if not themes:raise contract_failure('themeValidate','noReliableThemes',category='domain')
         themes,relations,relation_blocked,unchanged,corrections=self.relate_themes(lease=lease,intent=intent,
             source=source,run_id=run_id,themes=themes,catalog=catalog)
+        # A relation may bring a previous revision back into a signed theme.
+        # Drop a conflicting group intact; never edit its members in place.
+        if revisions or quote_conflicts:
+            earliest = {a['atomId']: min(e['turnIndex'] for e in a['evidence']) for a in catalog}
+            kept = []
+            for theme in themes:
+                # Retained members are from an earlier revision. A newly
+                # reported occurrence after the edit is not an old assertion.
+                first = min(earliest.get(aid, 0) for aid in theme.atom_ids)
+                if withheld.isdisjoint(theme.atom_ids) and not any(
+                        edit.contradicts(text) for index, edit in revisions if first <= index
+                        for text in (theme.title, theme.summary)):
+                    kept.append(theme)
+                    continue
+                relation = relations.pop(theme.key, {})
+                ids = sorted(set(theme.atom_ids) - set(relation.get('retained', {})))
+                for aid in ids:
+                    corrections.pop(aid, None)
+                relation_blocked = (*relation_blocked, dict(key=theme.key, atomIds=ids,
+                                                           reason='unresolvedCorrectionContext'))
+            themes = tuple(kept)
         blocked=tuple(blocked)+relation_blocked
         omitted=tuple(sorted(set(omitted)|{a for b in relation_blocked for a in b['atomIds']}))
         if not themes and relation_blocked and not unchanged:raise contract_failure('themeValidate','noReliableThemes',category='domain')

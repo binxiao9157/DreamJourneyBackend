@@ -626,6 +626,10 @@ def controlled_extractor(
                             "existingIndex": existing_index,
                             "relation": relation,
                         }
+                        if not intra_batch and (len(incoming) > 1 or len(existing) > 1):
+                            require(memory["_incomingIndex"] == incoming_index and prior["_existingIndex"] == existing_index,
+                                    "relation page ordinal mismatch")
+                            decision.update(incomingRef=memory["_ref"], existingRef=prior["_ref"])
                         if resolved_memory is not None:
                             decision["resolvedMemory"] = resolved_memory
                             register_trusted_fact(

@@ -4,14 +4,24 @@ The caller persists V5 children, theme revision and publication manifest in
 one UoW. No source text or model response is trusted as a Candidate binding.
 """
 from app.domain.owner_truth.live_topics import LiveThemeConflict, digest, next_theme_revision, supported_atom_catalog
-from app.services.owner_truth_live_recovery import source_turns
+from app.services.owner_truth_live_recovery import late_named_revisions, source_turns
 from app.services.owner_truth_formal_memory import PostgresOwnerTruthFormalMemoryRepository
 from app.domain.owner_truth.echo_evidence import review_evidence
+from app.services.owner_truth_live_memory_support import needs_event_scope_review
 from app.domain.owner_truth.memory_projection import (
     OWNER_TRUTH_MEMORY_PROJECTION_SCHEMA_VERSION, OWNER_TRUTH_MEMORY_PROJECTION_SOURCE,
 )
 from app.domain.owner_truth.search_documents import OWNER_TRUTH_SEARCH_DOCUMENT_PROJECTION_SCHEMA_VERSION
 from app.services.owner_truth_memory_projection_effects import MEMORY_PROJECTION_REBUILD_JOB_TYPE
+
+
+def _member_review(statement, originals):
+    comparison = review_evidence(statement, originals)
+    if (statement and not comparison.get("requiresIndividualReview")
+            and needs_event_scope_review(statement, originals)):
+        comparison.update(requiresIndividualReview=True, reviewReason="scope")
+    return comparison
+
 
 # A revision can retain members of several earlier snapshots. Check the source
 # of each member before pagination or CAS, not just the latest topic source.
@@ -23,6 +33,7 @@ _VISIBLE_MEMBERS = """NOT EXISTS (
     LEFT JOIN owner_truth.live_recovery_sessions session ON session.session_id=p.session_id
     WHERE member.topic_id=t.id AND member.version=t.current_version AND (
         session.session_id IS NULL OR src.state<>'active' OR src.authority_epoch<>t.authority_epoch
+        OR (t.state='pending' AND c.quarantine_code IS NOT NULL)
         OR src.vault_id<>t.vault_id OR src.owner_subject_id<>t.owner_subject_id
         OR session.coordinates->'excludedTurns' ?| ARRAY(
             SELECT jsonb_array_elements_text(c.payload->'content'->'sourceTurnIndices')
@@ -236,17 +247,17 @@ class PostgresLiveTopicRepository:
             text=content.get('statement') or content.get(primary or '')
             if not isinstance(text,str) or not text.strip():raise LiveThemeConflict('themeMemberTextUnavailable')
             details[atom]=dict(candidateId=binding['candidateId'],statement=text,kind=kind,
-                               **review_evidence(text, evidence[atom]))
+                               **_member_review(text, evidence[atom]))
         payload['memberDetails']=details
 
     def related_by_evidence(self, *, context, atom_ids):
         """A shared immutable atom is an exact relation, never a keyword guess."""
         with self._cursor() as cur:
             epoch=self._authority(cur,context)
-            cur.execute("""SELECT DISTINCT t.id FROM owner_truth.live_memory_topics t
+            cur.execute(f"""SELECT DISTINCT t.id FROM owner_truth.live_memory_topics t
                 JOIN owner_truth.live_memory_topic_members m ON m.topic_id=t.id AND m.version=t.current_version
                 WHERE t.vault_id=%s AND t.owner_subject_id=%s AND t.authority_epoch=%s
-                    AND m.atom_id=ANY(%s) ORDER BY t.id""",
+                    AND m.atom_id=ANY(%s) AND {_VISIBLE_MEMBERS} ORDER BY t.id""",
                 (context.vault_id,context.owner_subject_id,epoch,list(atom_ids)))
             ids=[str(row['id']) for row in cur.fetchall()]
             if len(ids)>1:raise LiveThemeConflict('themeMergeRequiresExplicitRelation')
@@ -326,13 +337,18 @@ class PostgresLiveTopicRepository:
         from uuid import UUID
         with self._cursor() as cur:
             self._authority(cur,context,authority_epoch)
-            cur.execute("""SELECT s.metadata FROM owner_truth.live_recovery_snapshots p
+            cur.execute("""SELECT s.metadata,
+                CASE WHEN r.coordinates->'pendingSnapshot' = 'true'::jsonb
+                       OR p.revision < jsonb_array_length(r.coordinates->'snapshots')
+                     THEN jsonb_build_object('frozen',p.snapshot->'messages','coordinates',r.coordinates)
+                END AS changed
+                FROM owner_truth.live_recovery_snapshots p
                 JOIN owner_truth.live_recovery_sessions r ON r.session_id=p.session_id
                 JOIN owner_truth.sources s ON s.id=p.source_id
                 WHERE p.id=%s AND p.source_id=%s AND r.vault_id=%s AND r.owner_subject_id=%s
                   AND r.authority_epoch=%s AND r.publication_authorization IS NOT NULL
                   AND s.state='active' AND s.authority_epoch=r.authority_epoch AND s.owner_subject_id=r.owner_subject_id
-                FOR SHARE OF p""",(snapshot_id,source_id,context.vault_id,context.owner_subject_id,authority_epoch))
+                FOR SHARE OF r,p""",(snapshot_id,source_id,context.vault_id,context.owner_subject_id,authority_epoch))
             source_row=cur.fetchone()
             if source_row is None:raise LiveThemeConflict('themeSourceMismatch')
             retained_members=retained_members or {}
@@ -348,7 +364,7 @@ class PostgresLiveTopicRepository:
             if len(ids)!=len(set(ids)):raise LiveThemeConflict('themeCandidateMembershipMismatch')
             cur.execute("""SELECT id,source_id,payload FROM owner_truth.memory_candidates
                 WHERE id=ANY(%s::uuid[]) AND source_id=%s AND vault_id=%s AND owner_subject_id=%s
-                  AND authority_epoch=%s AND decision_status='pending' FOR SHARE""",
+                  AND authority_epoch=%s AND decision_status='pending' AND quarantine_code IS NULL FOR SHARE""",
                 (ids,source_id,context.vault_id,context.owner_subject_id,authority_epoch))
             candidates={str(row['id']):row for row in cur.fetchall()}
             if set(candidates)!=set(ids):raise LiveThemeConflict('themeCandidateBindingMismatch')
@@ -364,8 +380,17 @@ class PostgresLiveTopicRepository:
             atoms={str(row['id']):row for row in cur.fetchall()}
             if set(atoms)!=set(atom_candidate_ids):raise LiveThemeConflict('themeAtomIdentityMismatch')
             catalog=supported_atom_catalog(atoms=list(atoms.values()),turns=source_turns(cur,source_row['metadata'],source_id))
+            # A receipt may have won the vault lock before this worker. Recheck
+            # only ledger messages missing from this immutable snapshot.
+            for index, edit in late_named_revisions(cur, source_row['changed']):
+                if any(edit.blocks(index, a['content'], a['evidence']) for a in catalog):
+                    raise LiveThemeConflict('relatedThemeEvidenceChanged')
             retained_catalog=[]
             if retained_members:
+                cur.execute(f"""SELECT 1 FROM owner_truth.live_memory_topics t
+                    WHERE t.id=%s AND {_VISIBLE_MEMBERS}""",(previous_topic_id,))
+                if cur.fetchone() is None:
+                    raise LiveThemeConflict('relatedThemeEvidenceChanged')
                 retained_catalog=[a for a in self._catalog_for_revision(cur,previous,context,authority_epoch) if a['atomId'] in retained_members]
                 if any(a['supportState']!='supported' for a in retained_catalog):raise LiveThemeConflict('relatedThemeEvidenceChanged')
             expected_evidence={e for atom in catalog+retained_catalog for e in atom['evidenceIds']}
@@ -436,7 +461,7 @@ class PostgresLiveTopicRepository:
             if current["state"] == "pending":
                 current["reviewRequired"] = [
                     atom["atomId"] for atom in catalog
-                    if review_evidence(next((atom["content"].get(k) for k in ("claim","summary","label")
+                    if _member_review(next((atom["content"].get(k) for k in ("claim","summary","label")
                                              if atom["content"].get(k)), ""),
                                        [e["text"] for e in atom["evidence"]]).get("requiresIndividualReview")
                 ]

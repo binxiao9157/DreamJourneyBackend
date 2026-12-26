@@ -22,6 +22,7 @@ from app.domain.owner_truth.source_commands import OwnerTruthCommandContext
 from app.domain.owner_truth.echo_exclusions import owner_instruction
 from app.domain.owner_truth.fact_scope import effective_narrative, fact_sentences, stage, year_subject
 from app.services.echo_formal_evidence import internal_text
+from app.services.owner_truth_live_memory_support import refusal_scope, unrestricted_context
 
 
 OWNER_TRUTH_ECHO_CONVERSATION_CONTEXT_SCHEMA_VERSION = (
@@ -316,14 +317,24 @@ def _normalize_persisted_turns(value: Any) -> tuple[OwnerTruthEchoConversationTu
 def _merge_exchange(existing, user, assistant, original, evidence, previous_turn_id):
     action, allowed = owner_instruction(original)
     if action:
-        if action in {"previous", "correct"}:
+        scope = refusal_scope(original) if action == "exclude" else None
+        if action in {"previous", "correct"} or scope:
             last = next((turn for turn in reversed(existing) if turn.role == "user"
                          and (previous_turn_id is None or turn.request_id == previous_turn_id)), None)
             if last and last.exclusion != "hidden":
+                safe = unrestricted_context(last.text, scope) if scope else ""
                 existing = tuple(turn for turn in existing if turn.request_id != last.request_id)
-                existing += (replace(last, text="[withheld]", exclusion="hidden", evidence=()),)
+                existing += (replace(last, text=safe or "[withheld]", evidence=(),
+                                     exclusion="exclude" if safe else "hidden"),)
         elif action in {"stop", "clarify"}:
             existing = ()
+        elif action == "exclude" and allowed:
+            # Comma-bound instructions already removed the targeted sentence.
+            # Resolve a standalone suffix before applying the excerpt budget.
+            body = original.strip().rstrip("。！？!?；;")
+            tail = re.split(r"[，,。！？!?；;\n]", body)[-1]
+            if not body.removesuffix(tail).rstrip().endswith(("，", ",")) and (local := refusal_scope(tail)):
+                allowed = unrestricted_context(allowed, local)
         user = replace(user, text=allowed or "[withheld]", exclusion=action if allowed else "hidden")
         return _bounded_turns((*existing, user))
     if assistant is None:

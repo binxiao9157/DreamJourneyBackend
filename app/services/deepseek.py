@@ -2,6 +2,7 @@ from app.services.echo_reference_grounding import REFERENCE_RULE
 from app.services.echo_formal_evidence import internal_text, verify_answer
 from app.services.echo_provider_timing import observe_echo_http
 import json
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -988,6 +989,19 @@ class PreparedLiveModelRequest:
     def payload(self) -> Dict[str, Any]:
         return json.loads(self.body)
 
+    def for_relation_batch_retry(self) -> "PreparedLiveModelRequest":
+        """Only the worker's fixed repair instruction may vary on a reserved retry."""
+        body = self.payload()
+        body["messages"][0]["content"] += (
+            " Previous response failed relation validation. Return every incomingIndex exactly once."
+            " For intraBatch=true, existingIndex MUST be smaller than incomingIndex;"
+            " incomingIndex=0 MUST have empty decisions. Never reference self or future atoms."
+            " If unrelated, return empty decisions; do not invent evidence or remove facts."
+        )
+        return PreparedLiveModelRequest.freeze({
+            "url": self.url, "headers": dict(self.headers), "json": body,
+        })
+
     def transport_request(self) -> Dict[str, Any]:
         return {"url": self.url, "headers": dict(self.headers), "content": self.body}
 
@@ -1383,9 +1397,14 @@ class DeepSeekLiveMemoryOrganizationProxy:
         prepared_request: Optional[PreparedLiveModelRequest] = None,
     ) -> Dict[str, Any]:
         normalized_turns = self.normalize_turns(turns)
-        request = prepared_request.transport_request() if prepared_request else self.build_relation_request(
+        incoming, existing = deepcopy(incoming), deepcopy(existing)
+        request = self.build_relation_request(
             turns=turns, incoming=incoming, existing=existing
         )
+        if prepared_request:
+            if PreparedLiveModelRequest.freeze(request) != prepared_request:
+                raise contract_failure("relationInput", "bindingMismatch", category="input")
+            request = prepared_request.transport_request()
         try:
             with self._client() as client:
                 response = self._post_with_deadline(client, request, stage="relationRequest")
@@ -1417,13 +1436,141 @@ class DeepSeekLiveMemoryOrganizationProxy:
                 content,
                 turns=normalized_turns,
                 existing_count=len(existing),
+                incoming=incoming, existing=existing,
             )
+            self._check_relation_time_change(normalized_turns, incoming, existing, review["decisions"])
             review.update(self._response_observation(response, stage="relationDecode"))
             return review
         except (TypeError, ValueError) as error:
             raise contract_failure(
                 "relationValidate", "schemaInvalid", eligible=True
             ) from error
+
+    @classmethod
+    def _bound_supplement(
+        cls, decision: Mapping[str, Any], turns: List[Dict[str, Any]],
+        target: Mapping[str, Any], addition: Mapping[str, Any],
+    ) -> Dict[str, Any]:
+        """The provider owns only the merged sentence. Structure comes from the selected pair."""
+        if set(decision) != {"existingIndex", "relation", "mergedText"}:
+            raise ValueError("unexpected supplement fields")
+        text = decision["mergedText"]
+        if not isinstance(text, str) or not text.strip() or len(text.strip()) > cls.maximum_memory_characters:
+            raise ValueError("invalid supplement text")
+        users = {t["index"] for t in turns if t["role"] == "user"}
+        for source in (target, addition):
+            kind = source.get("memoryKind")
+            primary = cls._primary_fields.get(kind)
+            if not primary or not isinstance(source.get(primary), str) or not source[primary].strip():
+                raise ValueError("invalid supplement source kind")
+            refs = source.get("sourceTurnIndices")
+            if not isinstance(refs, list) or not refs or any(type(i) is not int or i not in users for i in refs):
+                raise ValueError("invalid supplement evidence")
+            facets = source.get("facets")
+            if not validate_memory_facets(facets, facet_names=OWNER_TRUTH_FACET_NAMES).accepted:
+                raise ValueError("invalid supplement facets")
+            for name in OWNER_TRUTH_FACET_NAMES:
+                for item in facets[name]:
+                    indices = item.get("sourceTurnIndices")
+                    if not isinstance(indices, list) or not indices or any(
+                        type(i) is not int or i not in refs for i in indices
+                    ):
+                        raise ValueError("unbound supplement facet evidence")
+
+        # Do not copy atom identifiers, private proofs or grants from either side.
+        merged = {k: deepcopy(target[k]) for k in (
+            "memoryKind", "factType", "predicate", "object", "dimensions", "qualifiers", "affect"
+        ) if k in target}
+        merged[cls._primary_fields[target["memoryKind"]]] = text.strip()
+        merged["sourceTurnIndices"] = sorted(set(target["sourceTurnIndices"] + addition["sourceTurnIndices"]))
+        a, b = target["facets"], addition["facets"]
+        facets = merged["facets"] = deepcopy(a)
+        facets["confidence"] = min(float(a["confidence"]), float(b["confidence"]))
+        q = merged.setdefault("qualifiers", {})
+        incoming = addition.get("qualifiers", {})
+        if not isinstance(q, dict) or not isinstance(incoming, Mapping):
+            raise ValueError("invalid supplement qualifiers")
+        when, later = q.get("validTime") or {}, incoming.get("validTime") or {}
+        if not isinstance(when, Mapping) or not isinstance(later, Mapping):
+            raise ValueError("invalid supplement time")
+        old, new = when.get("expression"), later.get("expression")
+        if new and new != old:
+            if not isinstance(new, str) or new not in text:
+                raise ValueError("supplement time missing")
+            if old:
+                cls._replace_bound_time(turns, target, addition, facets, old, new)
+            q["validTime"] = deepcopy(later)
+        for key in ("place", "scenario", "strengthExpression", "currentApplicability", "polarity"):
+            value = incoming.get(key)
+            if value in (None, "", "unknown") or (key == "scenario" and value == new):
+                continue
+            if q.get(key) in (None, "", "unknown"):
+                q[key] = deepcopy(value)
+            elif key in ("place", "polarity") and q[key] != value:
+                raise ValueError("conflicting supplement qualifier")
+        for name in OWNER_TRUTH_FACET_NAMES:
+            for item in b[name]:
+                if item not in facets[name]:
+                    facets[name].append(deepcopy(item))
+        return merged
+
+    @classmethod
+    def _replace_bound_time(cls, turns, target, addition, facets, old, new):
+        # Only one explicit replacement is admissible. Never edit source text, or
+        # erase a list of unrelated times to make a conflicting merge succeed.
+        if not cls._explicit_time_change(turns, target, addition, old, new):
+            raise ValueError("ambiguous supplement time")
+        if any(t["value"] != old for t in facets["time"]):
+            raise ValueError("conflicting supplement times")
+        facets["time"] = []
+        for habit in facets["habits"]:
+            value = habit["value"]
+            if old in value:
+                if value.count(old) != 1:
+                    raise ValueError("ambiguous habit time")
+                habit["value"] = value.replace(old, new, 1)
+                habit["sourceTurnIndices"] = sorted(set(
+                    habit["sourceTurnIndices"] + addition["sourceTurnIndices"]
+                ))
+                habit["confidence"] = min(float(habit["confidence"]), float(addition["facets"]["confidence"]))
+
+    @staticmethod
+    def _explicit_time_change(turns, prior, incoming, old, new):
+        refs = incoming.get("sourceTurnIndices")
+        if (not isinstance(new, str) or not new or not isinstance(old, str) or len(old) < 2
+                or old in new or not isinstance(refs, list) or len(refs) != 1 or type(refs[0]) is not int):
+            return False
+        owner = {t["index"]: t["text"] for t in turns if t["role"] == "user"}
+        return bool(re.fullmatch(
+            r"更正[：:]\s*[^，。！？；\n]{0,32}时间(?:最终)?改为" + re.escape(new) + r"[。！]?",
+            owner.get(refs[0], "").strip(),
+        )) and any(type(i) is int and i < refs[0] and old in owner.get(i, "")
+                   for i in prior.get("sourceTurnIndices") or ())
+
+    @classmethod
+    def _check_relation_time_change(
+        cls, turns: List[Dict[str, Any]], incoming: Dict[str, Any],
+        existing: List[Dict[str, Any]], decisions: List[Dict[str, Any]],
+    ) -> None:
+        """Reject, never rewrite, stale details after a single explicit change of time."""
+        def expression(item: Mapping[str, Any]) -> str:
+            qualifiers = item.get("qualifiers")
+            when = qualifiers.get("validTime") if isinstance(qualifiers, Mapping) else None
+            value = when.get("expression") if isinstance(when, Mapping) else None
+            return value if isinstance(value, str) else ""
+
+        new = expression(incoming)
+        for decision in decisions:
+            if decision["relation"] != "supplement":
+                continue
+            prior = existing[decision["existingIndex"]]
+            old = expression(prior)
+            if not cls._explicit_time_change(turns, prior, incoming, old, new):
+                continue
+            merged = decision["resolvedMemory"]
+            if any(old in json.dumps(merged.get(key), ensure_ascii=False)
+                   for key in ("claim", "summary", "label", "object", "qualifiers", "facets")):
+                raise ValueError("superseded time in resolved memory")
 
     def build_relation_request(
         self,
@@ -1480,10 +1627,16 @@ class DeepSeekLiveMemoryOrganizationProxy:
         prepared_request: Optional[PreparedLiveModelRequest] = None,
     ) -> Dict[str, Any]:
         normalized_turns = self.normalize_turns(turns)
-        request = prepared_request.transport_request() if prepared_request else self.build_relation_batch_request(
+        incoming, existing = deepcopy(incoming), deepcopy(existing)
+        request = self.build_relation_batch_request(
             turns=turns, incoming=incoming, existing=existing,
             intra_batch=intra_batch,
         )
+        if prepared_request:
+            original = PreparedLiveModelRequest.freeze(request)
+            if prepared_request != original and prepared_request != original.for_relation_batch_retry():
+                raise contract_failure("relationInput", "bindingMismatch", category="input")
+            request = prepared_request.transport_request()
         try:
             with self._client() as client:
                 response = self._post_with_deadline(client, request, stage="relationRequest")
@@ -1516,6 +1669,7 @@ class DeepSeekLiveMemoryOrganizationProxy:
                 turns=normalized_turns,
                 incoming_count=len(incoming),
                 existing_count=len(existing),
+                incoming=incoming, existing=existing, intra_batch=intra_batch,
             )
             review.update(self._response_observation(response, stage="relationDecode"))
             return review
@@ -1597,6 +1751,103 @@ class DeepSeekLiveMemoryOrganizationProxy:
             evidence.append(item)
         return evidence
 
+    _relation_facet_shape = json.dumps(
+        {key: [] for key in OWNER_TRUTH_FACET_NAMES}, separators=(",", ":")
+    )
+    _relation_facet_keys = ("confidence", *OWNER_TRUTH_FACET_NAMES)
+    _relation_merge_rule = (
+        '仅 supplement 额外输出一个非空字符串 mergedText，表示合并后唯一完整的主文，保留偏好、'
+        '活动、场景限定原词、频率和最终细节。改时后仅保留新时间，不得残留旧时间。不要输出 resolvedMemory、'
+        'memoryKind、sourceTurnIndices、facets、evidenceFragmentIds 或其他字段。\n'
+    )
+    _relation_merge_example = (
+        '合并形状：{"existingIndex":0,"relation":"supplement","mergedText":"完整合并句"}。'
+        '示例只表示形状，不是事实。其他关系必须省略 mergedText，不可填 null。\n'
+    )
+    _relation_schema_note = (
+        '以下仅描述程序如何校验输入，禁止在回答中抄写：类型随目标，证据绑定双方；'
+        f'空数组模板：{_relation_facet_shape}\n'
+        f'输入共 {len(_relation_facet_keys)} 个键。输出前核对 facets 键集合：'
+        f'{json.dumps(_relation_facet_keys, separators=(",", ":"))}\n'
+        '只返回关系决定，不要输出下划线字段、证据 ID 或解释。'
+    )
+
+    _relation_facet_contract = _relation_merge_rule + _relation_merge_example + _relation_schema_note
+
+    _place_only_rule = (
+        "反例（不是证据）：“喜欢在公园练拳”与“补充：通常早上去公园”只是同地点，"
+        "到访时间不是练拳时间，必须 distinct，不能假设去公园就是去练拳。"
+    )
+
+    _relation_evidence_rules = """逐对读用户原话，核对主体、动作、具体对象、属性和范围；不按提取标签或“补充”二字配对。
+不同主题、不同动作仅共享地点、不同属性或可并存的并列值都是独立事实（distinct），不是 unresolved。
+命题等价（含“仍然”重申）为 duplicate。仅在原文明示同一具体活动和对象、补足其细节时用 supplement；
+例如明确补充偏爱做某事的通常时间，偏好与习惯标签不同也应合成一条。仅到同一地点不代表做同一件事。
+明确整项替换用 correction；若只改时间且新句省略了原活动细节，整条替换会丢信息，须用 supplement 返回完整最终事实：
+保留原活动、对象、场景和仍有效的限定，主文和所有结构字段只留新时间，不带旧时间；证据仍含原话、补充及更正。
+明确撤回用 retraction，只指向被撤回的那项，不连带其他事实。确有指代或关系歧义必须 unresolved，不能猜。"""
+
+    @classmethod
+    def _indexed_relation_page(cls, turns, incoming, existing):
+        """Bind coordinates to the ordered snapshot, including atom lineage and projected evidence."""
+        users = {t.get("originalTurnIndex", t["index"]) for t in turns if t["role"] == "user"}
+        snapshot = json.dumps(
+            [incoming, existing, cls._relation_prompt_evidence(turns)],
+            sort_keys=True, ensure_ascii=False, separators=(",", ":"),
+        )
+        page = sha256(snapshot.encode("utf-8")).digest()
+        seen_atoms = set()
+
+        def rows(facts, side, key):
+            output = []
+            for i, fact in enumerate(facts):
+                if not isinstance(fact, Mapping):
+                    raise contract_failure("relationInput", "batchEvidenceInvalid", category="input")
+                sources = fact.get("sourceTurnIndices")
+                ranges = fact.get("_sourceEvidenceRanges")
+                atoms = fact.get("_atomIds", [])
+                if (not isinstance(sources, list) or not sources
+                        or any(type(x) is not int or x not in users for x in sources)
+                        or len(set(sources)) != len(sources)
+                        or (ranges is not None and (
+                            not isinstance(ranges, list)
+                            or any(not isinstance(r, Mapping) or type(r.get("turnIndex")) is not int
+                                   for r in ranges)
+                            or {r["turnIndex"] for r in ranges} != set(sources)))
+                        or not isinstance(atoms, list)
+                        or any(not isinstance(x, str) or not x or x in seen_atoms for x in atoms)
+                        or len(set(atoms)) != len(atoms)
+                        or {"_incomingIndex", "_existingIndex", "_ref"}.intersection(fact)):
+                    raise contract_failure("relationInput", "batchEvidenceInvalid", category="input")
+                seen_atoms.update(atoms)
+                coord = f"{side}{i}"
+                ref = coord + "-" + sha256(page + coord.encode("ascii")).hexdigest()[:10]
+                # Put the claim next to its address, not behind the full proof and facets.
+                primary = cls._primary_fields.get(fact.get("memoryKind"))
+                row = {key: i, "_ref": ref, "sourceTurnIndices": sources}
+                if primary in fact:
+                    row[primary] = fact[primary]
+                row.update(sorted(fact.items()))
+                output.append(row)
+            return output
+
+        return rows(incoming, "N", "_incomingIndex"), rows(existing, "E", "_existingIndex")
+
+    @classmethod
+    def _disjoint_duplicate(cls, left, right, turns):
+        # Negative guard only: neither a common word nor a type match establishes equivalence.
+        if left.get("factType") == right.get("factType"):
+            return False
+
+        def anchors(fact):
+            texts = [fact.get(cls._primary_fields.get(fact.get("memoryKind")), "")]
+            texts.extend(t["text"] for t in turns if t["role"] == "user"
+                         and t.get("originalTurnIndex", t["index"]) in fact["sourceTurnIndices"])
+            return {pair for text in texts for pair in re.findall(r"(?=(\w\w))", text.casefold())}
+
+        a, b = anchors(left), anchors(right)
+        return bool(a and b and a.isdisjoint(b))
+
     @classmethod
     def _build_relation_batch_prompt(
         cls,
@@ -1610,6 +1861,11 @@ class DeepSeekLiveMemoryOrganizationProxy:
             cls._relation_prompt_evidence(turns),
             ensure_ascii=False, sort_keys=True, separators=(",", ":"),
         )
+        shape = (
+            '非 supplement 决策只能含 existingIndex 和 relation，不能填 null 或空对象。\n'
+            '非空决策形状示例：{"existingIndex":0,"relation":"duplicate"}；这只是格式，实际关系必须依据证据。'
+        )
+        contract = cls._relation_facet_contract
         if intra_batch:
             if incoming != existing:
                 raise contract_failure("relationInput", "intraBatchIdentityMismatch", category="input")
@@ -1625,33 +1881,46 @@ class DeepSeekLiveMemoryOrganizationProxy:
                 "incomingIndex=0的decisions必须为空。不得把事实与它自己的文本重复当成关系。"
             )
         else:
-            incoming_json = json.dumps(incoming, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-            existing_json = json.dumps(existing, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            indexed = len(incoming) > 1 or len(existing) > 1
+            if indexed:
+                incoming, existing = cls._indexed_relation_page(turns, incoming, existing)
+                shape = (
+                    '先逐行按 _incomingIndex 定位新事实，在既有页按 _existingIndex 定位目标。'
+                    '不要数行，不用轮号或相邻行代替索引。每项决定必须从这一对事实原样复制两侧 _ref：\n'
+                    '{"existingIndex":0,"relation":"duplicate","incomingRef":"新行的_ref","existingRef":"目标旧行的_ref"}。'
+                    '示例只表示形状。核对两个索引、两个引用和原话都指向同一对，重申不能绑给邻行。'
+                    '非 supplement 只有这四个字段，不填 null；supplement 在四个字段外增加 mergedText。'
+                )
+                contract = cls._relation_merge_rule + cls._relation_schema_note
+            incoming_json = json.dumps(incoming, ensure_ascii=False, sort_keys=not indexed, separators=(",", ":"))
+            existing_json = json.dumps(existing, ensure_ascii=False, sort_keys=not indexed, separators=(",", ":"))
             material = f"新事实页：{incoming_json}\n既有事实页：{existing_json}"
             intra_rule = "这是跨批检查。"
         return f"""分页核对最多八个新原子事实与一个既有事实页的关系。
 用户证据：{evidence}
 {material}
 {intra_rule}
+{cls._relation_evidence_rules}
+{cls._place_only_rule}
+逐行扫完允许比较的全部目标。本页无匹配（包括明确指向其他页的更正或撤回）时 decisions=[]；
+即使只有一个候选也不能强配。不同编号的不同事项、同一集合中新增的不同成员都分别保留。
 
 只输出：{{"results":[{{"incomingIndex":0,"scannedExistingCount":{len(existing)},"decisions":[]}}]}}。
 incomingIndex、existingIndex、scannedExistingCount 都必须是 JSON 整数，不得用字符串、布尔或小数。
 每个 incomingIndex（0至{len(incoming)-1}）必须且只能出现一次，scannedExistingCount 必须等于{len(existing)}。
 decisions 只列非 distinct 关系；每项含 existingIndex 与 relation。relation 只能是 duplicate、supplement、correction、retraction、unresolved。
 每个新事实至多一个非 distinct 目标；整个响应 decisions 不得超过64条。
-非 supplement 决策只能含 existingIndex 和 relation，必须省略 resolvedMemory，不能填 null 或空对象。
-非空决策形状示例：{{"existingIndex":0,"relation":"duplicate"}}；这只是格式，实际关系必须依据证据。
-supplement 必须额外返回 resolvedMemory：memoryKind 为 experience/knowledge/emotion，对应非空主字段 summary/claim/label；
-sourceTurnIndices 必须是本次提供的 user 轮整数索引，包含全部相关证据；facets 必须含0至1的数值 confidence，
-其余维度使用输入已有数组结构，非空项保留 value、evidenceMode、confidence、sourceTurnIndices，不生成无依据标签。
-若使用 evidenceFragmentIds，只能引用本次公开证据目录中的ID；不复制或编造 _atomIds、_sourceEvidenceRanges 等内部字段。
-保留有依据的其他业务字段，禁止改写主体、凭空补充或把不确定当成可合并。
-相似词、共同实体或时间相近都不能单独证明关系；无法确定必须 unresolved。不要输出解释。"""
+{shape}
+相似词、共同实体或时间相近都不能单独证明关系。无法确定必须 unresolved。
+{contract}"""
 
     @classmethod
     def parse_relation_batch_review(
         cls, content: str, *, turns: List[Dict[str, Any]],
         incoming_count: int, existing_count: int,
+        incoming: Optional[List[Dict[str, Any]]] = None,
+        existing: Optional[List[Dict[str, Any]]] = None,
+        intra_batch: bool = False,
     ) -> Dict[str, Any]:
         def reject(reason: str):
             raise contract_failure("relationValidate", reason, eligible=True)
@@ -1667,6 +1936,8 @@ sourceTurnIndices 必须是本次提供的 user 轮整数索引，包含全部�
         allowed = {"duplicate", "supplement", "correction", "retraction", "unresolved"}
         seen_incoming: set[int] = set()
         total_decisions = 0
+        indexed = not intra_batch and (incoming_count > 1 or existing_count > 1)
+        page = None
         normalized: List[Dict[str, Any]] = []
         for result in results:
             if not isinstance(result, Mapping):
@@ -1691,14 +1962,40 @@ sourceTurnIndices 必须是本次提供的 user 轮整数索引，包含全部�
                 if not isinstance(relation, str) or relation not in allowed:
                     reject("batchRelationInvalid")
                 item: Dict[str, Any] = {"existingIndex": existing_index, "relation": relation}
+                if "mergedText" in decision and relation != "supplement":
+                    reject("unexpectedResolvedMemory")
+                if indexed:
+                    if (not incoming or not existing or len(incoming) != incoming_count
+                            or len(existing) != existing_count):
+                        reject("batchEvidenceMismatch")
+                    if page is None:
+                        page = cls._indexed_relation_page(turns, incoming, existing)
+                    left, right = page[0][incoming_index], page[1][existing_index]
+                    if (decision.get("incomingRef") != left["_ref"]
+                            or decision.get("existingRef") != right["_ref"]):
+                        reject("batchEvidenceMismatch")
+                    if relation == "duplicate" and cls._disjoint_duplicate(left, right, turns):
+                        reject("batchDuplicateMismatch")
+                    decision = {k: v for k, v in decision.items() if k not in ("incomingRef", "existingRef")}
                 if relation == "supplement":
                     resolved = decision.get("resolvedMemory")
-                    if not isinstance(resolved, Mapping):
+                    if "mergedText" not in decision and not isinstance(resolved, Mapping):
                         reject("resolvedMemoryMissing")
                     try:
+                        if "mergedText" in decision:
+                            if (not incoming or not existing or len(incoming) != incoming_count
+                                    or len(existing) != existing_count):
+                                raise ValueError("unbound supplement")
+                            resolved = cls._bound_supplement(
+                                decision, turns, existing[existing_index], incoming[incoming_index],
+                            )
                         validated = cls.parse_organization(
                             json.dumps({"memories": [resolved]}, ensure_ascii=False), turns=turns,
                         )["memories"]
+                        if incoming and existing and len(validated) == 1:
+                            cls._check_relation_time_change(
+                                turns, incoming[incoming_index], existing, [dict(item, resolvedMemory=validated[0])]
+                            )
                     except (TypeError, ValueError) as error:
                         # Only fixed category labels leave this boundary; do not
                         # place arbitrary exception text or model values in logs.
@@ -1736,16 +2033,30 @@ sourceTurnIndices 必须是本次提供的 user 轮整数索引，包含全部�
         )
         incoming_json = json.dumps(incoming, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         existing_json = json.dumps(existing, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        sources = json.dumps([
+            {"existingIndex": i, "sourceTurnIndices": m.get("sourceTurnIndices", [])}
+            for i, m in enumerate(existing)
+        ], separators=(",", ":"))
         return f"""核对一个新原子事实与现有事实页的关系。
+按以下次序判定，原话优先于草案的 memoryKind、factType、scenario 和语法人称。先在原话中找唯一对应项，再看属性。
+1. 若用户明确补充同一具体活动的时间，先匹配完整动作和对象。旧偏好与新增的该活动习惯是一件事的两个侧面，
+应为 supplement，不能因“偏好/习惯”、测试场景与时间标签不同而判 distinct。若只改时间，延续该活动，不能丢失偏好。
+2. 例如“我的休闲偏好是弹钢琴”→“补充：我一般清晨弹钢琴”→“更正：练琴时间改为晚上”，
+前两句合为“我的休闲偏好是弹钢琴，一般清晨弹钢琴”，最后合为“我的休闲偏好是弹钢琴，一般晚上弹钢琴”。
+以上仅说明判法，例子不是证据。动作或对象不同、主体不同或明确是另一情境时不得照合，目标有歧义则 unresolved。
+{cls._place_only_rule}
+3. 整项改口且新句已完整表达替换结果才用 correction。新旧等价用 duplicate；明确撤销原项用 retraction。
+无对应关系才用 distinct。不同属性不能独自证明无关，也不能仅凭同词、同一地点或时间相近合并。
+本页索引与证据轮对应：{sources}
 用户证据：{evidence}
 新事实：{incoming_json}
 现有事实页：{existing_json}
 
-只输出：{{"decisions":[{{"existingIndex":0,"relation":"distinct"}}]}}。
-每个 existingIndex 必须且只能出现一次。relation 只能是 duplicate、supplement、correction、retraction、distinct、unresolved。
-duplicate 表示命题等价；correction 表示用户明确用新说法替代旧说法；retraction 表示用户明确撤回旧命题；无法确定必须 unresolved。
-supplement 仅用于同一事实的互补信息，并必须额外返回 resolvedMemory，结构与输入 memory 完全相同且引用全部相关 user sourceTurnIndices。
-相似词、共同实体或时间相近都不能单独证明关系。不要输出解释。"""
+只输出 JSON 对象，decisions 为数组，每项含整数 existingIndex 和 relation。
+每个 existingIndex 必须且只能出现一次。relation 按写入动作而不是原句开头的词选择：
+只改时间等局部更正需合成完整结果，必须返回 relation="supplement" 和 mergedText；即使用户说“更正”也一样。
+correction 表示直接丢弃旧项、仅用新句整条替换；correction、duplicate、retraction、distinct、unresolved 都只可有 existingIndex 和 relation。
+{cls._relation_facet_contract}"""
 
     @classmethod
     def parse_relation_review(
@@ -1754,6 +2065,8 @@ supplement 仅用于同一事实的互补信息，并必须额外返回 resolved
         *,
         turns: List[Dict[str, Any]],
         existing_count: int,
+        incoming: Optional[Dict[str, Any]] = None,
+        existing: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         cleaned = content.replace("```json", "").replace("```", "").strip()
         parsed = DeepSeekImageAnalysisProxy._loads_json(cleaned)
@@ -1780,8 +2093,14 @@ supplement 仅用于同一事实的互补信息，并必须额外返回 resolved
             ):
                 raise ValueError("Live memory relation decision is invalid")
             item: Dict[str, Any] = {"existingIndex": index, "relation": relation}
+            if "mergedText" in decision and relation != "supplement":
+                raise ValueError("unexpected supplement text")
             if relation == "supplement":
                 resolved = decision.get("resolvedMemory")
+                if "mergedText" in decision:
+                    if not incoming or not existing or len(existing) != existing_count:
+                        raise ValueError("unbound supplement")
+                    resolved = cls._bound_supplement(decision, turns, existing[index], incoming)
                 if not isinstance(resolved, Mapping):
                     raise ValueError("Live memory supplement misses resolved memory")
                 validated = cls.parse_organization(
@@ -1886,6 +2205,24 @@ supplement 仅用于同一事实的互补信息，并必须额外返回 resolved
     ) -> str:
         serialized_turns = json.dumps(turns, ensure_ascii=False, separators=(",", ":"))
         serialized_memories = json.dumps(memories, ensure_ascii=False, separators=(",", ":"))
+        user_indices = [turn["index"] for turn in turns if turn["role"] == "user"]
+        # Turn ids are transcript keys, not offsets into this chunk or page.
+        memory_example = "[]"
+        if memories:
+            cited = next((i for i in memories[0].get("sourceTurnIndices", ()) if i in user_indices), None)
+            memory_example = (
+                f'[{{"memoryIndex":0,"verdict":"supported","supportingTurnIndices":[{cited}]}}]'
+                if cited is not None else '[{"memoryIndex":0,"verdict":"uncertain","supportingTurnIndices":[]}]'
+            )
+        batch_rule = ""
+        if len(user_indices) > 1 or user_indices[0] != 1:
+            keys = json.dumps(user_indices, separators=(",", ":"))
+            batch_rule = (
+                f"\n核对输出：turnAssessments 的 turnIndex 依次完整列出 {keys}，不得按批内位置重新编号。"
+                "支持、报漏也用原 index；仅 memoryIndex 从 0 开始。示例不代表实际判定。"
+                "逐条读至末条用户发言，区分结束语与有内容的命名、编号等陈述。"
+                "仅按直接证据核对场景限定词，近形替换改变原意时不可支持。"
+            )
         responsibility_atom_ids = list(
             dict.fromkeys(
                 str(atom_id)
@@ -1932,7 +2269,7 @@ supplement 仅用于同一事实的互补信息，并必须额外返回 resolved
 {serialized_memories}
 
 输出严格 JSON：
-{{"schemaVersion":"{LIVE_MEMORY_SUPPORT_SCHEMA_VERSION}","turnAssessments":[{{"turnIndex":1,"speechAct":"assertion"}}],"memoryAssessments":[{{"memoryIndex":0,"verdict":"supported","supportingTurnIndices":[1]}}],"omittedFactBearingTurnIndices":[]{atom_scope_example}}}
+{{"schemaVersion":"{LIVE_MEMORY_SUPPORT_SCHEMA_VERSION}","turnAssessments":[{{"turnIndex":{user_indices[0]},"speechAct":"assertion"}}],"memoryAssessments":{memory_example},"omittedFactBearingTurnIndices":[]{atom_scope_example}}}
 
 规则：
 1. turnAssessments 只能包含 role=user 的 turn，不得包含 role=assistant；每个 role=user 的 turn 必须且只能出现一次；speechAct 只能是 assertion、correction、timeSupplement、query、quotedSpeech、ambiguous、conversationControl。
@@ -1946,7 +2283,7 @@ supplement 仅用于同一事实的互补信息，并必须额外返回 resolved
 7. 用户明确陈述的新事实、感受、观点及时间补充必须有最终 supported 草案；若生成器漏掉，将对应 turnIndex 放入 omittedFactBearingTurnIndices；仅排除本人明确要求不留的范围。
 7a. 逐项独立核对原话各命题，不沿用草案自报。先分清“整件不留”与“只不留属性”（均仅限本人明确要求不留的范围）：前者出现草案判 unsupported 且不报漏，也不要计作遗漏；后者凡在主文、对象、限定、情绪、附属字段或转述中含拒记具体值的草案判 unsupported（不计拒记值本身为遗漏），已去净拒记值且无补写新事实的其余有据草案照常核证；每项遗漏都应报——即使同轮只保留一部分有效稿（如原文有两件事只留一件），只要任一其他独立有据事实或其余独立有据事件无任何 supported 草案覆盖，须将该 turnIndex 放入 omittedFactBearingTurnIndices（分页按规则9），做到意外漏项报漏。改口旧稿单独成卡判 superseded；补充更正后逐命题核对行动人（未指明保留原状，不借邻近主语）及想做、差点做、差点没做、最终未做或实际做成。保留并列的不同体验者、各自情绪、程度词与各自证据（不同程度勿共用同一概括限定），避免遗漏及长期状态、动机或爱好推断。主文、对象、限定、情绪及每个附属字段逐个核证；仅允许同义等价表达或无歧义简称，禁止补写新事实。
 7b. 局部排除：支持单独判断，不可凭尚有一部分真实而放行。明确要求不留的属性须全部排除，主文、对象、限定、情绪、附属字段或转述若回带其大类、小类、上位下位、容器、部分数值或模糊说法，或补写替代值、留下“收进了”一类悬空谓语，判 unsupported。只留不包含弃项的自然完整最小事实（保留动作、对象、人物和已完成；地点不留的收存动作可用不带方向和位置的等义动词概括）且无补写者方可支持；该最小事实无 supported 草案覆盖时按规则7a报漏（不计弃项本身，分页按规则9）。
-8. 不确定时标 uncertain，不得猜测。不要输出正文、解释或 JSON 之外的文字。{atom_scope_rules}"""
+8. 不确定时标 uncertain，不得猜测。不要输出正文、解释或 JSON 之外的文字。{atom_scope_rules}{batch_rule}"""
 
     @staticmethod
     def parse_support_review(content: str) -> Dict[str, Any]:
@@ -2033,7 +2370,17 @@ supplement 仅用于同一事实的互补信息，并必须额外返回 resolved
 
     @classmethod
     def build_prompt(cls, turns: List[Dict[str, Any]]) -> str:
-        first_user_index = next(turn["index"] for turn in turns if turn["role"] == "user")
+        user_indices = [turn["index"] for turn in turns if turn["role"] == "user"]
+        first_user_index = user_indices[0]
+        batch_rule = ""
+        if len(user_indices) > 1:
+            batch_rule = (
+                f"\n输出前逐条检查至末条用户 index={user_indices[-1]}，不能因前面连续提问就整批判空。"
+                "纯提问或纯告别不记；夹在问题间或收尾时明确陈述的名称、代号及其归属也是事实，"
+                "按原文与原证据片段保留，不补写。仍须服从拒记、更正、撤回。"
+                "原话的场景限定词即使少见也要原样保留在正文和适用的 qualifiers.scenario，"
+                "不要纠成常用词或借用别轮的说法。"
+            )
         serialized_turns = json.dumps(turns, ensure_ascii=False, separators=(",", ":"))
         evidence_catalog = build_live_memory_evidence_catalog(turns)
         serialized_evidence = json.dumps(
@@ -2083,7 +2430,7 @@ supplement 仅用于同一事实的互补信息，并必须额外返回 resolved
 11. facet 的 sourceTurnIndices 也只能引用 role=user；关系 facet 只是记忆内容，不代表账号、家庭或分享权限。
 12. 用户说“我记得”“我觉得”“可能”“大概”等内容时，必须保留这种来源或不确定性，不得改写成已经核实的确定事实。
 13. 同一个原子事实只输出一次，不得仅为换一个 memoryKind、factType 或 dimensions 而重复输出。
-14. 不要输出诊断、评价、行动建议、模型解释或 JSON 之外的文字。"""
+14. 不要输出诊断、评价、行动建议、模型解释或 JSON 之外的文字。{batch_rule}"""
 
     @classmethod
     def parse_organization(
